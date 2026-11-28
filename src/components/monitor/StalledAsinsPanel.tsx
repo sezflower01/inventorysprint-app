@@ -51,6 +51,9 @@ const CONSTRAINT_LABELS: Record<string, { label: string; color: string; readable
 // Human-readable labels for internal constraint codes shown in drill-down
 const INTERNAL_CODE_LABELS: Record<string, string> = {
   above_bb_not_owner_no_raise: "Above BB — not owner, won't raise",
+  floor_blocked_profit_raise: "BB below floor — raised under next offer",
+  bb_cap_skipped_anchor_unreachable: "BB cap skipped — BB unreachable",
+  strict_match_unreachable_below_floor: "Exact match below floor — unreachable",
   raise_blocked_competitor_cheaper: "Competitor cheaper — raise blocked",
   smart_recapture_enforced: "Smart recapture rule active",
   profit_guard_warn: "Profit guard warning",

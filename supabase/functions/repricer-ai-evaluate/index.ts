@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.4';
+import { evaluateFloorBlockedRaise } from './_floorBlockedRaise.ts';
 import { convertCurrency, getSellerHomeCurrency } from '../_shared/fx-utils.ts';
 import { checkModuleAccess } from '../_shared/module-access-guard.ts';
 import { getListingUnitCost, getInventoryUnitCost } from '../_shared/cost-contract.ts';
@@ -1314,6 +1315,43 @@ function computeAiWinSalesBoosterPrice(
     };
   }
 
+  // FLOOR-BLOCKED PROFIT RAISE. When the competitive target is below the user's
+  // min floor we cannot compete down, do not own the Buy Box, and the GLOBAL
+  // RAISE GUARD immediately below disables every raise path — leaving a
+  // permanent hold at exactly the floor. See _floorBlockedRaise.ts for the
+  // state, the three rails whose shared premise fails here, and why this jumps
+  // straight to one cent under the next competitor instead of creeping.
+  const _fbr = evaluateFloorBlockedRaise({
+    currentPrice,
+    minPrice,
+    maxPrice,
+    buyboxPrice,
+    lowestFbaPrice,
+    lowestOverallPrice: lowestOverallPrice ?? null,
+    isBuyboxOwner: smartRaise.isBuyboxOwner,
+    hasLowerFbmCompetitor,
+    lowestEligibleCompetitorPrice: smartRaise.lowestEligibleCompetitorPrice,
+  });
+  const _floorBlockedRaise = 'decision' in _fbr ? _fbr.decision : null;
+  if (!_floorBlockedRaise) {
+    console.log(`[FLOOR_BLOCKED_RAISE] not applicable: ${(_fbr as { skip: string }).skip}`);
+  }
+
+  if (_floorBlockedRaise) {
+    const { target, above, downTarget } = _floorBlockedRaise;
+    console.log(`[FLOOR_BLOCKED_RAISE] floor=$${minPrice!.toFixed(2)} is above down-target $${downTarget.toFixed(2)} and we are not BB owner — the anchor is unreachable at any allowed price. Raising $${currentPrice!.toFixed(2)} → $${target.toFixed(2)} (one cent under next competitor $${above.toFixed(2)}). Exempt from bb_cap=${smartRaise.maxRaiseAboveBuyboxPercent ?? 'null'}% and matchExactly=${context.matchExactly} because both are defined against that unreachable anchor.`);
+    guardsApplied.push('floor_blocked_profit_raise');
+    if (smartRaise.maxRaiseAboveBuyboxPercent !== null) guardsApplied.push('bb_cap_skipped_anchor_unreachable');
+    if (context.matchExactly) guardsApplied.push('strict_match_unreachable_below_floor');
+    return {
+      mode: 'SMART_RAISE',
+      newPrice: target,
+      rawTargetPrice: target,
+      reason: `Cannot compete down: $${downTarget.toFixed(2)} is below your min floor $${minPrice!.toFixed(2)}, so the Buy Box is unreachable at any price you allow. Holding at the floor earned nothing, so raising to $${target.toFixed(2)} — one cent under the next FBA offer at $${above.toFixed(2)}. Same rank in the ladder, $${(target - currentPrice!).toFixed(2)}/unit more margin.`,
+      guardsApplied, intelligenceFactors: intelligence, isRaise: true, anchorDiagnostics,
+    };
+  }
+
   // === FIX 4: GLOBAL RAISE GUARD — If we DON'T own BB and price is above BB, force undercut ===
   // This prevents any raise path from firing when we're clearly overpriced
   if (currentPrice && buyboxPrice && !smartRaise.isBuyboxOwner && currentPrice > buyboxPrice) {
@@ -1710,7 +1748,17 @@ function computeAiWinSalesBoosterPrice(
       guardsApplied.push('manual_force_raise_blocked_fbm_anchor');
     } else {
     const fsrAnchor = smartRaise.lowestEligibleCompetitorPrice ?? anchorDiagnostics?.filtered_lowest_fba ?? null;
-    const fsrHasLowerFba = lowestFbaPrice != null && lowestFbaPrice < currentPrice - 0.005;
+    // A lower FBA offer that sits BELOW the min floor is not a competitor we
+    // are able to answer -- undercutting it is forbidden -- so it must not
+    // block a manual profit raise. Without this the button refused exactly the
+    // case it exists for: pinned at the floor, Buy Box out of reach, money left
+    // on the table at the next competitor. See FLOOR-BLOCKED PROFIT RAISE above.
+    const fsrLowerFbaReachable = (lowestFbaPrice != null && minPrice != null)
+      ? lowestFbaPrice >= minPrice - 0.005
+      : true;
+    const fsrHasLowerFba = lowestFbaPrice != null
+      && lowestFbaPrice < currentPrice - 0.005
+      && fsrLowerFbaReachable;
     // I-am-lowest-filtered: my current price is at or below the filtered competitor lane (excluding self).
     const fsrFilteredLow = anchorDiagnostics?.filtered_lowest_fba ?? null;
     const fsrIAmLowestFiltered = fsrFilteredLow == null
@@ -1718,7 +1766,15 @@ function computeAiWinSalesBoosterPrice(
       : currentPrice <= fsrFilteredLow + 0.005;
     // Treat suppressed/stale/unknown BB as eligible when I am the lowest filtered offer and
     // no lower eligible FBA exists — this is exactly the "profit probe" case the user requested.
-    const fsrBbOwnerOrLowest = smartRaise.isBuyboxOwner || fsrIAmLowestFiltered;
+    // Pinned at the floor with the whole competitor lane below it: we are not
+    // the lowest offer and never can be, which is the same unreachable-anchor
+    // state the automatic path handles. Treat it as eligible, or the manual
+    // override stays dead for the users whose rule has Smart Raise switched off.
+    const fsrFloorBlocked = minPrice != null
+      && currentPrice <= minPrice + 0.01
+      && fsrFilteredLow != null
+      && fsrFilteredLow < minPrice - 0.005;
+    const fsrBbOwnerOrLowest = smartRaise.isBuyboxOwner || fsrIAmLowestFiltered || fsrFloorBlocked;
     const fsrEligible = fsrBbOwnerOrLowest && fsrAnchor != null && fsrAnchor > currentPrice + 0.01 && !fsrHasLowerFba;
     if (fsrEligible) {
       const fsrBbLoss = context.bbLossAfterRaiseCount ?? 0;
@@ -1735,7 +1791,10 @@ function computeAiWinSalesBoosterPrice(
         };
       }
       const fsrGap = fsrAnchor - currentPrice;
-      const fsrStep = Math.min(0.20, fsrGap * 0.25);
+      // The $0.20 creep is a Buy-Box probe. Floor-blocked, there is no Buy Box
+      // to lose, so step the whole gap instead of spending eight hours getting
+      // there at $0.20 a run.
+      const fsrStep = fsrFloorBlocked ? fsrGap : Math.min(0.20, fsrGap * 0.25);
       let fsrTarget = Math.round((currentPrice + fsrStep) * 100) / 100;
       const fsrCeiling = Math.round((fsrAnchor - 0.01) * 100) / 100;
       if (fsrTarget > fsrCeiling) fsrTarget = fsrCeiling;

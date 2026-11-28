@@ -7,6 +7,11 @@
 const TOKEN_MAP: Record<string, string> = {
   // Buy Box ownership
   "above_bb_not_owner_no_raise": "Your price is higher than the Buy Box — can't raise further right now",
+  // Floor-blocked profit raise: the Buy Box sits below the min floor, so it
+  // cannot be won at any allowed price and holding at the floor earns nothing.
+  "floor_blocked_profit_raise": "Buy Box is below your minimum — raised to just under the next offer instead of sitting at your floor",
+  "bb_cap_skipped_anchor_unreachable": "Buy Box cap not applied — that Buy Box is unreachable below your minimum",
+  "strict_match_unreachable_below_floor": "Exact-match target is below your minimum, so it cannot be matched",
   "above_bb_not_owner": "Your price is above the Buy Box — you're not winning it",
   "below_bb_owner": "You're winning the Buy Box at a lower price",
   "bb_owner_hold": "You're winning the Buy Box — keeping your price steady",
