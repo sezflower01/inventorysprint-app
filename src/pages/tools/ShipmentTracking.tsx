@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Table,
   TableBody,
@@ -53,6 +54,8 @@ interface Shipment {
   shipment_status: string | null;
   created_at: string;
   updated_at: string;
+  /** Set when the operator has reconciled this shipment by hand. NULL = not checked. */
+  verified_at: string | null;
 }
 
 interface ShipmentItem {
@@ -685,7 +688,8 @@ export default function ShipmentTracking() {
       const newRows = (refreshed || []).filter(r => !beforeIds.has(r.shipment_id));
       const updatedRows = found - newRows.length;
 
-      setShipments(refreshed || []);
+      // types.ts has not been regenerated since verified_at was added (see CLAUDE.md).
+      setShipments((refreshed || []) as unknown as Shipment[]);
       setShipmentItems({});
 
       toast.success(
@@ -1107,6 +1111,48 @@ export default function ShipmentTracking() {
     return raw || "UNKNOWN";
   };
 
+  // VERIFIED MARK
+  //
+  // Persisted in fba_shipments.verified_at, so it survives a reload, a resync
+  // and a different browser -- the point is to not re-check the same shipment
+  // tomorrow, which a localStorage flag would not deliver.
+  //
+  // Written optimistically because the operator ticks several in a row and a
+  // round-trip per click would feel broken. `savingVerified` disables only the
+  // box being written, so the rest of the list stays clickable. On failure the
+  // tick reverts and says so, rather than leaving a mark that is not saved --
+  // a checkbox that lies about being saved is worse than one that refuses.
+  const [savingVerified, setSavingVerified] = useState<Set<string>>(new Set());
+
+  const toggleVerified = async (shipment: Shipment, next: boolean) => {
+    if (!user?.id) return;
+    const key = shipment.shipment_id;
+    const previous = shipment.verified_at;
+    const value = next ? new Date().toISOString() : null;
+
+    setShipments(prev => prev.map(s => (s.shipment_id === key ? { ...s, verified_at: value } : s)));
+    setSavingVerified(prev => new Set(prev).add(key));
+
+    const { error } = await (supabase
+      .from("fba_shipments") as any)
+      .update({ verified_at: value })
+      .eq("user_id", user.id)
+      .eq("shipment_id", key);
+
+    setSavingVerified(prev => {
+      const n = new Set(prev);
+      n.delete(key);
+      return n;
+    });
+
+    if (error) {
+      setShipments(prev => prev.map(s => (s.shipment_id === key ? { ...s, verified_at: previous } : s)));
+      toast.error(`Could not save the check mark for ${key}`, { description: error.message });
+    }
+  };
+
+  const verifiedCount = shipments.filter(s => s.verified_at).length;
+
   const filteredShipments = shipments
     .filter(s => {
       // Filter by display status so a CLOSED-but-still-shipping row appears
@@ -1451,7 +1497,32 @@ export default function ShipmentTracking() {
                 value={shipment.shipment_id}
                 className="border rounded-lg px-4 bg-card"
               >
-                <AccordionTrigger className="hover:no-underline">
+                <div className="flex items-center gap-3">
+                  {/*
+                    Leftmost column. Outside AccordionTrigger on purpose:
+                    the trigger renders a <button>, and a checkbox nested in a
+                    button is invalid HTML -- the inner control stops receiving
+                    its own clicks. Sitting beside the trigger keeps both
+                    working, and stopPropagation keeps a tick from expanding
+                    the row.
+                  */}
+                  <span
+                    className="flex shrink-0 items-center"
+                    onClick={(e) => e.stopPropagation()}
+                    title={
+                      shipment.verified_at
+                        ? `Checked ${new Date(shipment.verified_at).toLocaleString()} — click to clear`
+                        : "Mark as checked"
+                    }
+                  >
+                    <Checkbox
+                      checked={!!shipment.verified_at}
+                      disabled={savingVerified.has(shipment.shipment_id)}
+                      onCheckedChange={(v) => toggleVerified(shipment, v === true)}
+                      aria-label={`Mark shipment ${shipment.shipment_id} as checked`}
+                    />
+                  </span>
+                <AccordionTrigger className="flex-1 hover:no-underline">
                   <div className="flex items-center justify-between w-full pr-4">
                     <div className="flex items-center gap-4">
                       {(() => {
@@ -1517,6 +1588,7 @@ export default function ShipmentTracking() {
                     </div>
                   </div>
                 </AccordionTrigger>
+                </div>
                 <AccordionContent>
                   <div className="pt-4">
                     {loadingShipmentIds.has(shipment.shipment_id) ? (
