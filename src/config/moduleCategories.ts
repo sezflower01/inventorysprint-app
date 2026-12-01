@@ -7,8 +7,10 @@ import {
   BoxIcon,
   DollarSign,
   FilePlus,
+  Inbox,
   LayoutDashboard,
   ListChecks,
+  NotebookPen,
   Receipt,
   ScanLine,
   SearchX,
@@ -92,20 +94,36 @@ export const MODULE_CATEGORIES: ModuleCategory[] = [
         badges: ["free"],
         ga: "tool_menu_synced_inventory",
       },
+      // THESE TWO ARE A PAIR, AND THEY MUST NOT LOOK ALIKE.
+      //
+      // Both record inventory loss and both feed the same "Total Inventory
+      // Loss" block in the P&L, so they sat here with the SAME AlertTriangle
+      // icon and two near-identical red/orange gradients. Side by side in this
+      // category they read as one card, and neither description said the thing
+      // that actually separates them -- who creates the row.
+      //
+      //   Write-Off  = you type it. Nothing arrives on its own. Empty is normal.
+      //   Disposition = Amazon sends it. It queues up whether you look or not,
+      //                 and only an accepted row reaches the P&L.
+      //
+      // Hence the pen vs the inbox, and red (a decision already made) vs amber
+      // (something waiting on you). If either is restyled, keep them apart.
       {
         path: "/tools/inventory-writeoff",
         label: "Inventory Write-Off",
-        description: "Record warehouse losses (restricted, dead, expired). Flows into P&L as Business Loss.",
-        icon: AlertTriangle,
+        description:
+          "YOU record warehouse losses by hand — restricted, dead or expired stock. Enter what you paid; it leaves the P&L as Inventory Loss.",
+        icon: NotebookPen,
         color: "from-rose-500 to-red-600",
         ga: "tool_menu_inventory_writeoff",
       },
       {
         path: "/tools/disposition-management",
         label: "Disposition Management",
-        description: "Review removals, disposals & liquidations. Tracks unsellable losses fed into your P&L.",
-        icon: AlertTriangle,
-        color: "from-red-500 to-orange-600",
+        description:
+          "AMAZON sends removals, disposals & liquidations here for review. Pending rows count for nothing until you accept them — check it monthly.",
+        icon: Inbox,
+        color: "from-amber-500 to-yellow-600",
         ga: "tool_menu_disposition_management",
       },
       {
