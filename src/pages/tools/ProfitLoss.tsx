@@ -28,6 +28,12 @@ import {
   dispositionLoss as computeDispositionLoss,
   sumRows,
 } from "@/lib/profitloss/plModel";
+import {
+  type ExpenseOccurrenceRow,
+  EXPENSE_PL_SELECT,
+  expenseCategory,
+  expenseTotalForMonth,
+} from "@/lib/profitloss/expenseOccurrences";
 import { format } from "date-fns";
 import Navbar from "@/components/Navbar";
 import { Button } from "@/components/ui/button";
@@ -394,9 +400,18 @@ export default function ProfitLoss() {
   const [plAddOn, setPlAddOn] = useState<{ income: number; expenses: number; cogs: number; profit: number; pendingOrderCount: number }>({
     income: 0, expenses: 0, cogs: 0, profit: 0, pendingOrderCount: 0,
   });
-  // Manual operating expenses (from /tools/expenses) — Salary, rent, etc.
-  // These are deducted from Net Profit on the top KPI card.
-  const [manualOpExpenses, setManualOpExpenses] = useState(0);
+  // NO manualOpExpenses STATE HERE, deliberately.
+  //
+  // There used to be one, with a comment claiming it was "deducted from Net
+  // Profit on the top KPI card". It was not: the value was fetched, expanded
+  // through ~85 lines of its own recurrence logic, written to state, and then
+  // never read by anything. One more expense-expansion implementation to keep
+  // in step with the others, doing nothing, re-querying on every date change.
+  //
+  // Operating expenses reach the screen through <MonthlyPLBreakdown>, which is
+  // the single P&L display on this page and subtracts them itself. If a KPI
+  // card ever needs the figure, take it from
+  // @/lib/profitloss/expenseOccurrences -- do not write a fourth expander.
 
   // ── Marketplace filter (ALL | US | CA | MX | BR) ──
   // Matches the button UI on Mobile Live Sales. Persisted so the page keeps
@@ -631,96 +646,6 @@ export default function ProfitLoss() {
       cancelled = true;
     };
   }, [user, startDate, endDate, mpParam, applyMpFilter]);
-
-  // Fetch manual operating expenses for the selected period and expand
-  // recurring entries (monthly/weekly/etc.) into the selected period total.
-  // Annual/planned entries are intentional estimates and must not be capped
-  // at the current reconciliation cutoff.
-  useEffect(() => {
-    if (!user || !startDate || !endDate) {
-      setManualOpExpenses(0);
-      return;
-    }
-    let cancelled = false;
-    (async () => {
-      try {
-        const ws = new Date(`${startDate}T00:00:00`);
-        const we = new Date(`${endDate}T23:59:59`);
-        // Cap recurring operating expenses (Salary, Rent, etc.) at today —
-        // we should not pre-charge future months for real recurring expenses.
-        // (COGS adjustments like the $23,000 annual estimate are handled
-        // separately and intentionally spread across all 12 months.)
-        const today = new Date();
-        const effEnd = we < today ? we : today;
-        if (effEnd < ws) {
-          if (!cancelled) setManualOpExpenses(0);
-          return;
-        }
-        const { data, error } = await supabase
-          .from("expenses")
-          .select("amount,expense_date,end_date,frequency,skipped_months")
-          .eq("user_id", user.id)
-          .lte("expense_date", endDate);
-        if (error) throw error;
-        let total = 0;
-        for (const r of (data || []) as Array<{
-          amount: number; expense_date: string; end_date: string | null; frequency: string | null;
-          skipped_months: string[] | null;
-        }>) {
-          const amount = Number(r.amount) || 0;
-          if (amount <= 0) continue;
-          const start = new Date(`${r.expense_date}T00:00:00`);
-          const stop = r.end_date ? new Date(`${r.end_date}T23:59:59`) : null;
-          const a = start > ws ? start : ws;
-          const bWindow = stop && stop < effEnd ? stop : effEnd;
-          if (bWindow < a) continue;
-          const freq = (r.frequency || "one_time").toLowerCase();
-          const skipped = new Set((r.skipped_months ?? []).map((s) => s.slice(0, 7)));
-          const monthKey = (y: number, m0: number) =>
-            `${y}-${String(m0 + 1).padStart(2, "0")}`;
-          if (freq === "one_time" || freq === "once") {
-            if (start >= ws && start <= effEnd) {
-              if (!skipped.has(monthKey(start.getFullYear(), start.getMonth()))) total += amount;
-            }
-          } else if (freq === "monthly") {
-            // Iterate month-by-month so we can honor skipped_months.
-            const cursor = new Date(a.getFullYear(), a.getMonth(), 1);
-            const last = new Date(bWindow.getFullYear(), bWindow.getMonth(), 1);
-            while (cursor <= last) {
-              if (!skipped.has(monthKey(cursor.getFullYear(), cursor.getMonth()))) total += amount;
-              cursor.setMonth(cursor.getMonth() + 1);
-            }
-          } else if (freq === "weekly") {
-            const weeks = Math.floor((bWindow.getTime() - a.getTime()) / (7 * 86400000)) + 1;
-            total += Math.max(0, weeks) * amount;
-          } else if (freq === "daily") {
-            const days = Math.floor((bWindow.getTime() - a.getTime()) / 86400000) + 1;
-            total += Math.max(0, days) * amount;
-          } else if (freq === "quarterly") {
-            const months =
-              (bWindow.getFullYear() - a.getFullYear()) * 12 +
-              (bWindow.getMonth() - a.getMonth()) + 1;
-            total += Math.max(0, Math.ceil(months / 3)) * amount;
-          } else if (freq === "half_yearly") {
-            const months =
-              (bWindow.getFullYear() - a.getFullYear()) * 12 +
-              (bWindow.getMonth() - a.getMonth()) + 1;
-            total += Math.max(0, Math.ceil(months / 6)) * amount;
-          } else if (freq === "annually" || freq === "yearly" || freq === "annual") {
-            const years = bWindow.getFullYear() - a.getFullYear() + 1;
-            total += Math.max(0, years) * amount;
-          } else {
-            if (start >= ws && start <= effEnd) total += amount;
-          }
-        }
-        if (!cancelled) setManualOpExpenses(total);
-      } catch (e) {
-        console.error("[ProfitLoss] manual expenses fetch failed", e);
-        if (!cancelled) setManualOpExpenses(0);
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [user, startDate, endDate]);
 
   // Fetch Inventory Disposition Loss for the period.
   // Rule: SUM(unsellable_qty * unit_cost - recovery_amount) where status IN ('accepted','adjusted').
@@ -1590,17 +1515,17 @@ export default function ProfitLoss() {
 
       // Pre-fetch all manual operating expenses (Salary, rent, etc.) once,
       // then expand per month using the same logic as the on-page calculation.
-      let opExpenseRows: Array<{
-        amount: number; expense_date: string; end_date: string | null;
-        frequency: string | null; skipped_months: string[] | null; category?: string | null;
-      }> = [];
+      let opExpenseRows: ExpenseOccurrenceRow[] = [];
       try {
         const { data: opData } = await supabase
           .from('expenses')
-          .select('amount,expense_date,end_date,frequency,skipped_months,category')
+          // EXPENSE_PL_SELECT: the old hand-written list omitted
+          // amount_overrides, so a per-occurrence amount edit never reached the
+          // Excel either -- the same silent gap the screen had.
+          .select(EXPENSE_PL_SELECT)
           .eq('user_id', user.id)
           .lte('expense_date', `${exportYear}-12-31`);
-        opExpenseRows = (opData || []) as any;
+        opExpenseRows = (opData || []) as unknown as ExpenseOccurrenceRow[];
       } catch (e) {
         console.error('[Export] expenses fetch failed', e);
       }
@@ -1608,68 +1533,37 @@ export default function ProfitLoss() {
       // Collect all distinct categories across the year so we can render
       // one dynamic row per category in the export (Salary, Rent, etc.).
       const allCategories = Array.from(new Set(
-        opExpenseRows.map(r => (r.category && String(r.category).trim()) || 'Uncategorized')
+        opExpenseRows.map(expenseCategory)
       )).sort((a, b) => a.localeCompare(b));
 
       const exportToday = new Date();
+      /**
+       * One month of manual operating expenses, by category.
+       *
+       * The arithmetic is NOT done here. It comes from expandExpenseIntoYear,
+       * the same expander <MonthlyPLBreakdown> uses, so the Excel and the
+       * screen cannot disagree about what a series costs. The copy that used to
+       * live here disagreed in three ways: it multiplied a quarterly or weekly
+       * series by a period count instead of stepping it, it handled `annually`
+       * by matching the start month rather than stepping years, and it read
+       * `amount` while ignoring amount_overrides. All three produced numbers the
+       * screen never showed.
+       *
+       * The only thing left local is the per-category grouping, which the Excel
+       * needs and the screen does differently.
+       */
       const computeOpExpensesForMonth = (mo: typeof months[number]): { total: number; byCategory: Record<string, number> } => {
-        const ws = new Date(mo.year, mo.month, 1, 0, 0, 0);
-        const we = new Date(mo.year, mo.month + 1, 0, 23, 59, 59);
-        // Cap recurring operating expenses at today so future months don't
-        // get pre-charged with Salary/Rent that hasn't been paid yet.
-        const effEnd = we < exportToday ? we : exportToday;
         const byCategory: Record<string, number> = {};
         for (const c of allCategories) byCategory[c] = 0;
-        if (effEnd < ws) return { total: 0, byCategory };
         let total = 0;
-        const add = (cat: string, amt: number) => {
-          if (amt <= 0) return;
+        for (const r of opExpenseRows) {
+          // Cap at today so a future month is not pre-charged with Salary or
+          // Rent that has not been paid yet.
+          const amt = expenseTotalForMonth(r, mo.year, mo.month, { cap: exportToday });
+          if (amt === 0) continue;
+          const cat = expenseCategory(r);
           total += amt;
           byCategory[cat] = (byCategory[cat] || 0) + amt;
-        };
-        for (const r of opExpenseRows) {
-          const amount = Number(r.amount) || 0;
-          if (amount <= 0) continue;
-          const cat = (r.category && String(r.category).trim()) || 'Uncategorized';
-          const start = new Date(`${r.expense_date}T00:00:00`);
-          const stop = r.end_date ? new Date(`${r.end_date}T23:59:59`) : null;
-          const a = start > ws ? start : ws;
-          const bWindow = stop && stop < effEnd ? stop : effEnd;
-          if (bWindow < a) continue;
-          const freq = (r.frequency || 'one_time').toLowerCase();
-          const skipped = new Set((r.skipped_months ?? []).map((s) => s.slice(0, 7)));
-          const monthKey = (y: number, m0: number) => `${y}-${String(m0 + 1).padStart(2, '0')}`;
-          if (freq === 'one_time' || freq === 'once') {
-            if (start >= ws && start <= effEnd) {
-              if (!skipped.has(monthKey(start.getFullYear(), start.getMonth()))) add(cat, amount);
-            }
-          } else if (freq === 'monthly') {
-            const cursor = new Date(a.getFullYear(), a.getMonth(), 1);
-            const last = new Date(bWindow.getFullYear(), bWindow.getMonth(), 1);
-            while (cursor <= last) {
-              if (!skipped.has(monthKey(cursor.getFullYear(), cursor.getMonth()))) add(cat, amount);
-              cursor.setMonth(cursor.getMonth() + 1);
-            }
-          } else if (freq === 'weekly') {
-            const weeks = Math.floor((bWindow.getTime() - a.getTime()) / (7 * 86400000)) + 1;
-            add(cat, Math.max(0, weeks) * amount);
-          } else if (freq === 'daily') {
-            const days = Math.floor((bWindow.getTime() - a.getTime()) / 86400000) + 1;
-            add(cat, Math.max(0, days) * amount);
-          } else if (freq === 'quarterly') {
-            const monthsCount = (bWindow.getFullYear() - a.getFullYear()) * 12 + (bWindow.getMonth() - a.getMonth()) + 1;
-            add(cat, Math.max(0, Math.ceil(monthsCount / 3)) * amount);
-          } else if (freq === 'half_yearly') {
-            const monthsCount = (bWindow.getFullYear() - a.getFullYear()) * 12 + (bWindow.getMonth() - a.getMonth()) + 1;
-            add(cat, Math.max(0, Math.ceil(monthsCount / 6)) * amount);
-          } else if (freq === 'annually' || freq === 'yearly' || freq === 'annual') {
-            const annMonth = start.getMonth();
-            if (mo.month === annMonth && mo.year >= start.getFullYear()) {
-              if (!skipped.has(monthKey(mo.year, mo.month))) add(cat, amount);
-            }
-          } else {
-            if (start >= ws && start <= effEnd) add(cat, amount);
-          }
         }
         return { total, byCategory };
       };

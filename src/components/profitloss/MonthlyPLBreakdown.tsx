@@ -36,16 +36,9 @@ import { toast } from "@/hooks/use-toast";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
-  addDays,
-  addMonths,
-  addWeeks,
-  addQuarters,
-  addYears,
-  startOfYear,
-  endOfYear,
-  isAfter,
-  isBefore,
-} from "date-fns";
+  EXPENSE_PL_SELECT,
+  expandExpenseIntoYear,
+} from "@/lib/profitloss/expenseOccurrences";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const SETTLEMENT_REPORT_RETENTION_DAYS = 90;
@@ -96,6 +89,8 @@ interface ExpenseRow {
   end_date: string | null;
   is_advertising_cost: boolean | null;
   skipped_months?: string[] | null;
+  /** { "YYYY-MM": amount } — a per-occurrence edit from /tools/expenses. */
+  amount_overrides?: Record<string, number> | null;
 }
 
 // ── Monthly COGS row from get_monthly_cogs RPC ──────────────────────────
@@ -115,61 +110,10 @@ interface CogsAdjustmentRow {
   period_end: string;
 }
 
-/** Parse a Postgres DATE ("YYYY-MM-DD") as a LOCAL date. Never use
- * `new Date("YYYY-MM-DD")` — that parses as UTC midnight and rolls back a day
- * in negative timezones, so an expense dated the 1st shows up on the previous
- * month's last day. See [DATE Column TZ Parsing]. */
-function parseLocalDate(s: string): Date {
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
-  if (m) return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-  return new Date(s);
-}
-
-/** Expand one expense into all monthly occurrences inside the requested year. */
-function expandExpenseIntoYear(exp: ExpenseRow, year: number): { m: number; amount: number }[] {
-  const yearStart = startOfYear(new Date(year, 0, 1));
-  const yearEnd = endOfYear(new Date(year, 0, 1));
-  const start = parseLocalDate(exp.expense_date);
-  const end = exp.end_date ? parseLocalDate(exp.end_date) : yearEnd;
-  // Cap recurring operating expenses (Salary, Rent, etc.) at today so the
-  // monthly breakdown doesn't pre-charge future months. COGS adjustments
-  // (e.g. the $23,000 annual inventory-loss estimate) are handled in a
-  // different code path and remain spread across all 12 months.
-  const today = new Date();
-  const cap = isAfter(yearEnd, today) ? today : yearEnd;
-  const out: { m: number; amount: number }[] = [];
-  const skipped = new Set((exp.skipped_months ?? []).map((s) => s.slice(0, 7)));
-  const monthKey = (d: Date) =>
-    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-  const push = (d: Date) => {
-    if (isBefore(d, yearStart) || isAfter(d, yearEnd)) return;
-    if (isAfter(d, end)) return;
-    if (isAfter(d, cap)) return;
-    if (d.getFullYear() !== year) return;
-    if (skipped.has(monthKey(d))) return;
-    out.push({ m: d.getMonth(), amount: Number(exp.amount) || 0 });
-  };
-  const SAFETY = 5000;
-  let i = 0;
-  const step = (advance: (d: Date) => Date) => {
-    let d = new Date(start);
-    while (i++ < SAFETY && !isAfter(d, end) && !isAfter(d, yearEnd)) {
-      push(d);
-      d = advance(d);
-    }
-  };
-  switch (exp.frequency) {
-    case "one_time": push(start); break;
-    case "daily": step((d) => addDays(d, 1)); break;
-    case "weekly": step((d) => addWeeks(d, 1)); break;
-    case "monthly": step((d) => addMonths(d, 1)); break;
-    case "quarterly": step((d) => addQuarters(d, 1)); break;
-    case "half_yearly": step((d) => addMonths(d, 6)); break;
-    case "annually": step((d) => addYears(d, 1)); break;
-    default: push(start);
-  }
-  return out;
-}
+// parseLocalDate and expandExpenseIntoYear used to live here. Both moved to
+// @/lib/profitloss/expenseOccurrences so this screen and the Excel export share
+// ONE expander -- and so amount_overrides (a per-occurrence amount edit from
+// /tools/expenses) is applied, which this copy never did.
 
 export default function MonthlyPLBreakdown({ year, refreshKey = 0, onCogsBaseTotalChange, mode = 'reconciled', marketplace = 'ALL', ilStyleView: ilStyleViewProp, onIlStyleViewChange, highlightMonths }: Props) {
   const highlightSet = useMemo(() => new Set(highlightMonths ?? []), [highlightMonths]);
@@ -364,7 +308,10 @@ export default function MonthlyPLBreakdown({ year, refreshKey = 0, onCogsBaseTot
         user
           ? supabase
               .from("expenses")
-              .select("id,amount,category,frequency,expense_date,end_date,is_advertising_cost,skipped_months")
+              // EXPENSE_PL_SELECT, not a hand-written list: the previous one
+              // omitted amount_overrides, so every single-occurrence amount
+              // edit was invisible here with no error to show it.
+              .select(EXPENSE_PL_SELECT)
               .eq("user_id", user.id)
               .lte("expense_date", yearEndIso)
               .or(`end_date.is.null,end_date.gte.${yearStartIso}`)
