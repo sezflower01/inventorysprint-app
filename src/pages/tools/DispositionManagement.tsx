@@ -755,9 +755,18 @@ export default function DispositionManagement() {
 
     const OVERSTATED_AT = 1.5; // 50% over the purchase cost is not rounding
     const suspect: Array<{ r: DispoRow; real: number }> = [];
+    const priceless: DispoRow[] = [];
     const clean: DispoRow[] = [];
     let unchecked = 0;
     for (const r of pending) {
+      // ⚠️ HOLD BACK A ROW WITH NO COST. Accepting it books $0.00, which on
+      //    the report is indistinguishable from "nothing was lost" -- so it
+      //    is not a small error, it is an invisible one. This path accepted
+      //    2 such rows on 2026-12-01 and 5 more had been sitting accepted at
+      //    $0 since April, silently dropping deductible loss. The sync now
+      //    refuses to auto-accept these for the same reason; the manual
+      //    button must not be the softer door.
+      if (!(Number(r.unit_cost) > 0)) { priceless.push(r); continue; }
       const real = r.msku ? purchase.get(r.msku) : undefined;
       if (!real || !(real > 0)) { unchecked += 1; clean.push(r); continue; }
       if ((Number(r.unit_cost) || 0) > real * OVERSTATED_AT) suspect.push({ r, real });
@@ -765,10 +774,11 @@ export default function DispositionManagement() {
     }
 
     if (!clean.length) {
-      toast.error(
-        `All ${suspect.length} pending row(s) have a unit cost that disagrees with ` +
-        `their purchase record. Fix the costs first — nothing was accepted.`
-      );
+      const why = [
+        suspect.length ? `${suspect.length} disagree with their purchase record` : "",
+        priceless.length ? `${priceless.length} have no unit cost at all` : "",
+      ].filter(Boolean).join(" and ");
+      toast.error(`Nothing was accepted: ${why}. Fix the costs first.`);
       return;
     }
 
@@ -780,6 +790,15 @@ export default function DispositionManagement() {
       ``,
       `This adds ${fmtUSD(money)} to Inventory Loss.`,
     ];
+    if (priceless.length) {
+      const u = priceless.reduce((n, r) => n + (r.unsellable_qty || 0), 0);
+      lines.push(
+        ``,
+        `SKIPPED — ${priceless.length} row(s) covering ${u} unsellable unit(s) have NO unit cost.`,
+        `Accepting them would book $0.00 and look like no loss happened. Run`,
+        `"Backfill costs from Library", or set the cost with the pencil icon, then accept.`,
+      );
+    }
     if (suspect.length) {
       suspect.sort((a, b) =>
         (Number(b.r.unit_cost) || 0) * (b.r.unsellable_qty || 0) -

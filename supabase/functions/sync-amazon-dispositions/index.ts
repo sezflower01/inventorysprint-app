@@ -4,7 +4,10 @@
 // Source report: GET_FBA_FULFILLMENT_REMOVAL_ORDER_DETAIL_DATA
 // Date attribution: last-updated-date  (NOT request-date)
 // Dedup key: (user_id, removal_order_id, asin, msku, disposition_date) for source='amazon_report'
-// Default status: pending_review (user must Accept/Ignore/Adjust to flow into P&L)
+// Status on insert: 'accepted' when Amazon's unsellable count comes with a
+// resolved unit cost (Amazon already made that determination), otherwise
+// 'pending_review' -- which now means "we don't know what it cost", not
+// "nobody has looked at it". See the block around the `status` assignment.
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
@@ -588,9 +591,45 @@ async function upsertDispositions(supabase: any, userId: string, parsed: ParsedR
     const unit_cost = costCache.get(cacheKey) || 0;
     const total_qty = b.sellable + b.unsellable;
 
-    // Auto-accept zero-loss rows (fully sellable, no unsellable units → no P&L impact, no review needed)
-    const isZeroLoss = b.unsellable === 0 && b.sellable > 0;
-    const status: 'pending_review' | 'accepted' = isZeroLoss ? 'accepted' : 'pending_review';
+    // ---- AUTO-ACCEPT WHAT AMAZON HAS ALREADY DETERMINED -------------------
+    //
+    // Changed 2026-12-02. Previously ONLY zero-loss rows auto-accepted and
+    // every row with unsellable units waited in pending_review for a human.
+    //
+    // That gate was pointed at the wrong question. The removal report states
+    // how many units came back UNSELLABLE -- that is Amazon's finding, and
+    // the seller re-confirming it adds no information. All the gate actually
+    // achieved was that a real, tax-deductible write-off sat outside the P&L
+    // until somebody remembered to click Accept, every month, forever. Miss a
+    // month and Inventory Loss silently reads low; there is no warning,
+    // because an un-accepted row looks identical to no loss at all.
+    //
+    // The one thing the report CANNOT tell us is what the unit cost was. So
+    // the human gate moves there, which is where the genuine risk always was:
+    //
+    //   unsellable = 0                      -> accepted (no loss either way)
+    //   unsellable > 0, cost resolved       -> accepted (Amazon decided it)
+    //   unsellable > 0, cost NOT resolved   -> pending_review (needs a cost)
+    //
+    // ⚠️ A ZERO-COST ROW MUST NEVER AUTO-ACCEPT. It books $0.00, which on the
+    //    report is indistinguishable from "nothing was lost", so it is
+    //    invisible -- 7 rows had been sitting accepted at $0 since 2026-04-28,
+    //    quietly dropping deductible loss, and were only found by auditing
+    //    costs rather than losses.
+    //
+    // What makes this safe is the pair: this cost gate, plus lookupUnitCost()
+    // returning 0 rather than guessing from an ambiguous inventory.cost. The
+    // 2026-12-01 incident was never caused by accepting Amazon's unsellable
+    // counts -- it was caused by accepting them at a LOT TOTAL. Keep both
+    // halves; auto-accept on its own, over the old cost lookup, would have
+    // booked those lot totals with no human in the loop at all.
+    //
+    // Only ever reached by a fresh INSERT (duplicates are skipped on the
+    // unique index), so this cannot flip a row already set to ignored.
+    const noLoss = b.unsellable === 0;
+    const costResolved = unit_cost > 0;
+    const status: 'pending_review' | 'accepted' =
+      noLoss || costResolved ? 'accepted' : 'pending_review';
 
     const row = {
       user_id: userId,
