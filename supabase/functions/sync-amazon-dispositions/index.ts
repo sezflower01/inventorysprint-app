@@ -256,20 +256,28 @@ function toIsoDate(raw: string | null): string {
  */
 async function lookupUnitCost(supabase: any, userId: string, asin: string, msku: string): Promise<number> {
   // 1) created_listings (Contract A: amount = unit cost; or cost/units).
-  //    Only reachable when an ASIN is known -- i.e. not for removal rows.
-  if (asin) {
+  //
+  //    ⚠️ MATCH ON SKU AS WELL AS ASIN. The removal report carries no ASIN, so
+  //    an asin-only lookup skips this -- the authoritative source -- for every
+  //    synced removal row, and falls through to the ambiguous inventory.cost.
+  //    Measured 2026-12-01 over the ambiguous-bucket rows of one account: 171
+  //    of 175 resolve here once sku is tried, 4 more from sales, 0 left over.
+  //    One SKU alone -- a 74-unit lot stored at its lot total -- held six
+  //    accepted rows whose sellable units a single recorded outcome would
+  //    have charged at ~74x their real cost.
+  for (const [col, val] of [['asin', asin], ['sku', msku]] as const) {
+    if (!val) continue;
     const { data } = await supabase
       .from('created_listings')
       .select('amount, cost, units, updated_at')
       .eq('user_id', userId)
-      .eq('asin', asin)
+      .eq(col, val)
       .order('updated_at', { ascending: false })
       .limit(1);
     const row = data?.[0];
-    if (row) {
-      if (row.amount != null && Number(row.amount) >= 0) return Number(row.amount);
-      if (Number(row.cost) > 0 && Number(row.units) > 0) return Number(row.cost) / Number(row.units);
-    }
+    if (!row) continue;
+    if (row.amount != null && Number(row.amount) > 0) return Number(row.amount);
+    if (Number(row.cost) > 0 && Number(row.units) > 0) return Number(row.cost) / Number(row.units);
   }
 
   // 2) What the identical unit cost when it SOLD. Unambiguously per-unit, and
