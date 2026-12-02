@@ -8,6 +8,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
+import { dispositionLoss } from "@/lib/profitloss/plModel";
 import { Download, RefreshCw } from "lucide-react";
 import Navbar from "@/components/Navbar";
 
@@ -324,26 +325,25 @@ export default function ReportsAccounting() {
 
         if (dispErr) throw dispErr;
 
-        const businessOutcomes = new Set(["sold_elsewhere", "disposed", "partial_recovery", "restricted_unsold"]);
+        // Loss AND unit count come from dispositionLoss() in plModel.ts, which
+        // is the P&L's own rule.
+        //
+        // ⚠️ THIS WAS A THIRD HAND-ROLLED COPY and it disagreed. It reproduced
+        //    the outcome split correctly but tallied `acc.units` with NO
+        //    `loss > 0` guard, while MonthlyPLBreakdown only counts units from
+        //    rows that actually book a loss. A row whose unit cost never
+        //    resolved therefore showed up as units written off beside a dollar
+        //    figure that excluded it, so this page and the monthly P&L reported
+        //    different unit counts for the same year and the same rows. Every
+        //    row in the gap was one costed at 0.
+        //
+        //    dispositionLoss() already returns units: 0 whenever loss <= 0, so
+        //    delegating fixes the count as well as keeping the money in step.
+        //    Do not re-inline this; see the header of plModel.ts.
         const acc = { removal: 0, disposal: 0, liquidation: 0, mfn_return: 0, other: 0, total: 0, units: 0 };
         (dispRows || []).forEach((r: any) => {
-          const sellable = Number(r.sellable_qty || 0);
-          const unsellable = Number(r.unsellable_qty || 0);
-          const cost = Number(r.unit_cost || 0);
-          const recovery = Number(r.recovery_amount || 0);
-          const outcome = String(r.outcome || "pending");
-
-          let loss = 0;
-          let countedUnits = 0;
-          if (businessOutcomes.has(outcome)) {
-            // Whole batch is the loss (net of any recovery).
-            loss = Math.max(0, (sellable + unsellable) * cost - recovery);
-            countedUnits = sellable + unsellable;
-          } else {
-            // Standard Amazon-reported loss (unsellable only, net of recovery).
-            loss = Math.max(0, unsellable * cost - recovery);
-            countedUnits = unsellable;
-          }
+          const { loss, units: countedUnits } = dispositionLoss(r);
+          if (loss <= 0) return;
 
           const t = String(r.disposition_type || "").toLowerCase();
           if (t === "removal") acc.removal += loss;
