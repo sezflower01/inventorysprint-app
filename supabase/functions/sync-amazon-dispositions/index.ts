@@ -8,6 +8,7 @@
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { inventoryCostIsPerUnit } from "./cost-contract.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -211,8 +212,51 @@ function toIsoDate(raw: string | null): string {
   return raw.slice(0, 10);
 }
 
+/**
+ * The per-unit cost of one removed/disposed unit.
+ *
+ * ⚠️ inventory.cost IS NOT RELIABLY A PER-UNIT COST. On some rows it is the
+ * total paid for a whole lot. Nothing on the row says which, and reading it
+ * raw books a cheap item at up to 100x its real cost -- the multiplier is the
+ * lot quantity, so the error is unbounded and silent.
+ *
+ * Measured against sales_orders.unit_cost on 2026-12-01, over every SKU of
+ * this account that has both a cost and a sale:
+ *
+ *   unit_cost_manual   units   SKUs   cost==sold   cost/units==sold   cost>1.5x
+ *   true               >1       107          43                  0           1
+ *   true               <=1      661         468                  0           8
+ *   false              >1       308         136                 82         106
+ *   false              <=1      854         686                  0          15
+ *
+ * Read the third row: in that bucket BOTH populations live side by side --
+ * 136 rows where cost is already per-unit and 82 where it is a lot total --
+ * so the bucket cannot be resolved from the inventory row at all. Dividing by
+ * units would be exactly as wrong as not dividing, just for the other 136.
+ * A manual cost, by contrast, is per-unit: 0 of 107 divided cleanly.
+ *
+ * So the order below is deliberate, and step 2 is the one that matters:
+ * sales_orders.unit_cost is unambiguously per-unit AND is the same figure the
+ * P&L already charges as COGS for that SKU, so a disposition costed from it
+ * can never disagree with the sale of the identical unit.
+ *
+ * WHAT THIS COST ON 2026-12-01. A year of pending rows was accepted in one go
+ * and the P&L's Inventory Loss roughly doubled. 19 of 226 rows carried a lot
+ * total; between them they booked ~25x the loss those units actually cost.
+ * Nothing errored and nothing looked odd except the bottom line. This is the
+ * cause; the revert and its evidence are in scripts/, not in git history.
+ *
+ * ⚠️ Step 1 never fires for removals. GET_FBA_FULFILLMENT_REMOVAL_ORDER_DETAIL_DATA
+ * carries no ASIN, so every synced row has asin IS NULL and falls straight
+ * through. Do not assume the created_listings contract is protecting you here.
+ *
+ * Returning 0 is a real answer -- "no cost I can stand behind". It books $0
+ * loss, which is visible on the Disposition page and fixable with Backfill
+ * costs from Library. A fabricated 100x number is not visible and not fixable.
+ */
 async function lookupUnitCost(supabase: any, userId: string, asin: string, msku: string): Promise<number> {
-  // 1) created_listings (Contract A: amount = unit cost; or cost/units)
+  // 1) created_listings (Contract A: amount = unit cost; or cost/units).
+  //    Only reachable when an ASIN is known -- i.e. not for removal rows.
   if (asin) {
     const { data } = await supabase
       .from('created_listings')
@@ -227,46 +271,64 @@ async function lookupUnitCost(supabase: any, userId: string, asin: string, msku:
       if (Number(row.cost) > 0 && Number(row.units) > 0) return Number(row.cost) / Number(row.units);
     }
   }
-  // 2) inventory.cost (by SKU first, then ASIN)
-  if (msku) {
+
+  // 2) What the identical unit cost when it SOLD. Unambiguously per-unit, and
+  //    already the P&L's COGS for this SKU, so the two cannot contradict.
+  const sold = await lookupSoldUnitCost(supabase, userId, asin, msku);
+  if (sold > 0) return sold;
+
+  // 3) inventory.cost -- ONLY where it cannot be a lot total. See the table
+  //    above: a manual cost is per-unit, and a row with units <= 1 has no lot
+  //    to total. Anything else is the ambiguous bucket, and we decline it.
+  for (const [col, val] of [['sku', msku], ['asin', asin]] as const) {
+    if (!val) continue;
     const { data } = await supabase
-      .from('inventory').select('cost').eq('user_id', userId).eq('sku', msku).limit(1);
-    if (data?.[0]?.cost && Number(data[0].cost) > 0) return Number(data[0].cost);
-  }
-  if (asin) {
-    const { data } = await supabase
-      .from('inventory').select('cost').eq('user_id', userId).eq('asin', asin).limit(1);
-    if (data?.[0]?.cost && Number(data[0].cost) > 0) return Number(data[0].cost);
+      .from('inventory')
+      .select('cost, units, unit_cost_manual')
+      .eq('user_id', userId)
+      .eq(col, val)
+      .limit(1);
+    const row = data?.[0];
+    if (!row || !(Number(row.cost) > 0)) continue;
+    if (inventoryCostIsPerUnit(row)) return Number(row.cost);
+    // Ambiguous: cost may be a lot total. Decline rather than guess.
+    return 0;
   }
   return 0;
 }
 
-// MFN returns come from real customer orders → best cost source is sales_orders.unit_cost
-async function lookupMfnReturnUnitCost(supabase: any, userId: string, asin: string, msku: string): Promise<number> {
-  // Prefer most recent sale of the same ASIN with a real unit_cost
-  if (asin) {
+/**
+ * sales_orders.unit_cost for the same item — the trustworthy per-unit figure.
+ *
+ * ⚠️ Match on `sku`, not `seller_sku`. Measured 2026-12-01: of 85,924 orders,
+ * `sku` is set on 80,420 and `seller_sku` on only 38,681, and where both exist
+ * they agree on 38,430 of 38,681. Keying off seller_sku alone silently reaches
+ * under half the history, which is why seller_sku is only the fallback here.
+ */
+async function lookupSoldUnitCost(supabase: any, userId: string, asin: string, msku: string): Promise<number> {
+  const attempts: Array<[string, string]> = [];
+  if (asin) attempts.push(['asin', asin]);
+  if (msku) attempts.push(['sku', msku], ['seller_sku', msku]);
+  for (const [col, val] of attempts) {
     const { data } = await supabase
       .from('sales_orders')
       .select('unit_cost, order_date')
       .eq('user_id', userId)
-      .eq('asin', asin)
+      .eq(col, val)
       .gt('unit_cost', 0)
       .order('order_date', { ascending: false })
       .limit(1);
-    if (data?.[0]?.unit_cost && Number(data[0].unit_cost) > 0) return Number(data[0].unit_cost);
-  }
-  if (msku) {
-    const { data } = await supabase
-      .from('sales_orders')
-      .select('unit_cost, order_date')
-      .eq('user_id', userId)
-      .eq('seller_sku', msku)
-      .gt('unit_cost', 0)
-      .order('order_date', { ascending: false })
-      .limit(1);
-    if (data?.[0]?.unit_cost && Number(data[0].unit_cost) > 0) return Number(data[0].unit_cost);
+    const uc = Number(data?.[0]?.unit_cost ?? 0);
+    if (uc > 0) return uc;
   }
   return 0;
+}
+
+// MFN returns come from real customer orders → best cost source is sales_orders.unit_cost.
+// Delegates to lookupSoldUnitCost so it also benefits from the `sku` fallback;
+// this used to key off seller_sku alone, which reaches under half the orders.
+async function lookupMfnReturnUnitCost(supabase: any, userId: string, asin: string, msku: string): Promise<number> {
+  return await lookupSoldUnitCost(supabase, userId, asin, msku);
 }
 
 // ---------- Generic report runner ----------
