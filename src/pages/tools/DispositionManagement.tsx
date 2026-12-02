@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { toast } from "sonner";
+import { dispositionLoss } from "@/lib/profitloss/plModel";
 import { Upload, Plus, Trash2, Pencil, CheckCircle2, XCircle, Filter, Download, RefreshCw, Ban, CalendarRange, ChevronDown } from "lucide-react";
 
 type DispoType = "removal" | "disposal" | "liquidation" | "mfn_return";
@@ -74,14 +75,31 @@ const today = () => new Date().toISOString().slice(0, 10);
 const calcAmazonLoss = (_r: Pick<DispoRow, "unsellable_qty" | "unit_cost" | "recovery_amount" | "outcome">) => 0;
 
 /**
- * Business Loss — matches InventoryLab: unsellable units × unit cost, net of any
- * recovery (e.g., liquidation proceeds). Applies to every row, regardless of
- * outcome status. Sellable units returned to inventory are NOT a loss.
+ * Loss for one row — DELEGATED to the P&L's own rule, deliberately.
+ *
+ * ⚠️ THIS USED TO BE A SECOND, DISAGREEING FORMULA. It charged
+ *    `unsellable × cost` on every row and its comment asserted that sellable
+ *    units are never a loss "regardless of outcome status". `dispositionLoss()`
+ *    in plModel.ts -- which is what actually reaches the P&L and the
+ *    accountant -- says the opposite, with a reason: once the seller records a
+ *    business outcome (sold_elsewhere / disposed / restricted_unsold /
+ *    partial_recovery) the whole quantity has left the business, so SELLABLE
+ *    units are lost too and the charge becomes `(sellable + unsellable) × cost`.
+ *
+ *    The two agreed only by accident of the current data: every row carrying a
+ *    business outcome happened to have sellable_qty = 0, so both formulas
+ *    returned the same number and the divergence stayed invisible. Rows with
+ *    outcome still pending hold hundreds of sellable units, and THIS PAGE is
+ *    where the seller records that outcome -- so the first time they used the
+ *    outcome buttons, the on-screen total would have silently fallen below the
+ *    P&L figure their accountant files from.
+ *
+ *    Keep this a delegation. A second local copy of a P&L rule is exactly how
+ *    the Web and Excel reports drifted apart before; see plModel.ts's header.
  */
-const calcBusinessLoss = (r: Pick<DispoRow, "unsellable_qty" | "unit_cost" | "recovery_amount">) => {
-  const cost = (Number(r.unsellable_qty) || 0) * (Number(r.unit_cost) || 0);
-  return Math.max(0, cost - (Number(r.recovery_amount) || 0));
-};
+const calcBusinessLoss = (
+  r: Pick<DispoRow, "sellable_qty" | "unsellable_qty" | "unit_cost" | "recovery_amount" | "outcome">,
+) => dispositionLoss(r).loss;
 
 /** Total P&L impact for a row (Amazon + Business). */
 const calcTotalLoss = (r: DispoRow | (Pick<DispoRow, "sellable_qty" | "unsellable_qty" | "unit_cost" | "recovery_amount" | "outcome">)) =>
@@ -583,7 +601,18 @@ export default function DispositionManagement() {
    */
   const backfillCosts = async () => {
     if (!user?.id) return;
-    const candidates = filtered.filter(r => (!r.unit_cost || r.unit_cost <= 0) && r.asin);
+    // ⚠️ MATCH ON SKU AS WELL AS ASIN, AND ACCEPT A ROW THAT HAS ONLY A SKU.
+    //
+    //    The FBA removal report carries no ASIN, so every synced removal row
+    //    has asin IS NULL. This filter used to require r.asin and the lookup
+    //    below used to query created_listings by asin only -- so the button
+    //    silently skipped EVERY synced removal row, which is precisely the
+    //    population whose cost is missing. It reported "no rows need a
+    //    backfill" and looked like it had worked.
+    //
+    //    Identical trap, identical fix, as sync-amazon-dispositions: see the
+    //    lookupUnitCost() header in that function.
+    const candidates = filtered.filter(r => (!r.unit_cost || r.unit_cost <= 0) && (r.msku || r.asin));
     if (!candidates.length) {
       toast.info("No rows in view need a cost backfill.");
       return;
@@ -591,28 +620,46 @@ export default function DispositionManagement() {
     if (!confirm(`Backfill unit cost on ${candidates.length} row(s) from your Product Library?`)) return;
 
     const tId = toast.loading(`Looking up costs for ${candidates.length} row(s)…`);
-    const asins = Array.from(new Set(candidates.map(r => r.asin as string)));
-    const costByAsin: Record<string, number> = {};
-    for (let i = 0; i < asins.length; i += 200) {
-      const chunk = asins.slice(i, i + 200);
-      const { data: cl } = await supabase
-        .from("created_listings")
-        .select("asin, amount, cost, units, updated_at")
-        .eq("user_id", user.id)
-        .in("asin", chunk)
-        .order("updated_at", { ascending: false });
-      for (const row of (cl || []) as any[]) {
-        if (!row.asin || costByAsin[row.asin] != null) continue;
-        let unit = 0;
-        if (row.amount != null && Number(row.amount) >= 0) unit = Number(row.amount);
-        else if (Number(row.cost) > 0 && Number(row.units) > 0) unit = Number(row.cost) / Number(row.units);
-        if (unit > 0) costByAsin[row.asin] = unit;
+
+    const readUnit = (row: { amount?: number | null; cost?: number | null; units?: number | null }) => {
+      // amount > 0, not >= 0: a stored 0 is far more often "never filled in"
+      // than "this unit was free", and the previous `>= 0` latched onto that 0
+      // and then failed the `unit > 0` test instead of falling through to
+      // cost/units, which recovers the real figure.
+      if (row.amount != null && Number(row.amount) > 0) return Number(row.amount);
+      if (Number(row.cost) > 0 && Number(row.units) > 0) return Number(row.cost) / Number(row.units);
+      return 0;
+    };
+
+    // Chunked at 100 because PostgREST silently caps a wide .in() -- a
+    // truncated response is indistinguishable from "this SKU has no cost".
+    const lookup = async (col: "sku" | "asin", keys: string[]) => {
+      const out: Record<string, number> = {};
+      for (let i = 0; i < keys.length; i += 100) {
+        const { data: cl } = await supabase
+          .from("created_listings")
+          .select(`${col}, amount, cost, units, updated_at`)
+          .eq("user_id", user.id)
+          .in(col, keys.slice(i, i + 100))
+          .order("updated_at", { ascending: false });
+        for (const row of (cl || []) as any[]) {
+          const key = row[col] as string | null;
+          if (!key || out[key] != null) continue; // newest-first, so first wins
+          const unit = readUnit(row);
+          if (unit > 0) out[key] = unit;
+        }
       }
-    }
+      return out;
+    };
+
+    const bySku = await lookup("sku", [...new Set(candidates.map(r => r.msku).filter(Boolean) as string[])]);
+    const byAsin = await lookup("asin", [...new Set(candidates.map(r => r.asin).filter(Boolean) as string[])]);
 
     let ok = 0, fail = 0, missing = 0;
     for (const r of candidates) {
-      const unit = costByAsin[r.asin as string];
+      // SKU first: it names the exact lot that was bought, whereas one ASIN can
+      // span several SKUs purchased at different costs.
+      const unit = (r.msku ? bySku[r.msku] : undefined) ?? (r.asin ? byAsin[r.asin] : undefined);
       if (!unit) { missing++; continue; }
       const { error } = await supabase
         .from("inventory_dispositions")
@@ -625,7 +672,7 @@ export default function DispositionManagement() {
     }
     toast.dismiss(tId);
     if (fail) toast.error(`Backfilled ${ok}, failed ${fail}, missing ${missing}`);
-    else if (missing) toast.warning(`Backfilled ${ok}. ${missing} ASIN(s) had no cost in Product Library.`);
+    else if (missing) toast.warning(`Backfilled ${ok}. ${missing} row(s) had no cost in Product Library.`);
     else toast.success(`Backfilled cost on ${ok} row(s).`);
     await fetchRows();
   };

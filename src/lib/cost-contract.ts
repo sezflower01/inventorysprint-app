@@ -148,6 +148,53 @@ export function isListingRowConsistent(
  *   1. `cost` (already the unit cost in Contract A)
  *   2. `amount / units` (derive unit cost from total value)
  *   3. `null`
+ *
+ * ============================================================================
+ * ⚠️ CONTRACT A IS NOT TRUE OF EVERY ROW. `inventory.cost` CAN BE A LOT TOTAL.
+ * ============================================================================
+ *
+ * Measured 2026-12-02 against created_listings (the purchase record) over one
+ * account, every inventory row with a positive cost:
+ *
+ *   unit_cost_manual   agrees   >1.5x the purchase record
+ *   false              1,721    180   (worst ~3,000x)
+ *   true                 921     11   (worst ~40x)
+ *
+ * On 123 of those 180 rows the multiple EQUALS the purchase quantity exactly.
+ * That is not drift or a different lot -- the column is holding the lot total
+ * where a unit cost is declared. The 99.98% ledger confirmation in the header
+ * of this file measured `amount ≈ cost * units` SELF-consistency, which stays
+ * true when both columns are scaled by the same wrong factor. It was never
+ * evidence that `cost` is per-unit.
+ *
+ * There is NOTHING ON THE ROW that separates the two populations, so neither
+ * `cost` nor `cost / units` is safe on its own -- dividing is exactly as wrong
+ * as not dividing, just for the other rows. `units` is current stock, not the
+ * purchase quantity, so it cannot even recover the unit cost by division once
+ * any of the lot has sold.
+ *
+ * So DO NOT reach for `inventory.cost` when you need a unit cost. Resolve in
+ * this order instead:
+ *   1. created_listings keyed by SKU, then ASIN  (`getListingUnitCost`)
+ *      -- SKU FIRST, and never ASIN alone: an FBA removal row has no ASIN at
+ *         all, so an asin-only lookup skips the authoritative table entirely.
+ *   2. the unit cost the item sold at (already per-unit, and already the COGS)
+ *   3. this helper, and only where the row cannot be a lot total --
+ *      `unit_cost_manual === true` or `units <= 1`.
+ *
+ * WHY THIS IS A COMMENT AND NOT A GUARD IN THE CODE: as of 2026-12-02 every
+ * live caller is shielded, because each one consults created_listings (or a
+ * COG-on-record / asin_cost_overrides entry) BEFORE falling through to here,
+ * and zero rows on the measured account reach this function's raw-`cost` path.
+ * Adding a guard that returns null would change behaviour at ~15 call sites to
+ * fix nothing today. The real incident came from the one consumer that had NO
+ * such precedence -- sync-amazon-dispositions, which read inventory.cost
+ * directly and looked created_listings up by ASIN only; see
+ * supabase/functions/sync-amazon-dispositions/cost-contract.ts for the tested
+ * predicate and its measurement table.
+ *
+ * If you add a NEW consumer, give it that precedence. Do not trust this
+ * function as a primary source.
  */
 export function getInventoryUnitCost(row: InventoryCostRow): number | null {
   const cost = toNumberOrNull(row.cost);
