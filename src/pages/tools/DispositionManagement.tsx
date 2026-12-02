@@ -635,27 +635,140 @@ export default function DispositionManagement() {
    * Safe — sellable rows in pending_review are intentionally NOT touched
    * (they require manual review or markRestricted).
    */
+  /**
+   * The unit cost each SKU was actually bought at, from created_listings.
+   *
+   * ⚠️ This is a SAFETY CHECK, not a cost source -- it never writes. It exists
+   * because inventory.cost holds a per-unit cost on some rows and a LOT TOTAL
+   * on others, with nothing marking which, and sync-amazon-dispositions used
+   * to copy it raw. That booked cheap items at up to 100x their real cost, and
+   * on 2026-12-01 a bulk accept moved ~25x the real loss of 19 rows into the
+   * P&L with nothing on screen to suggest it.
+   *
+   * created_listings is authoritative: `amount` states the unit cost outright
+   * and `cost / units` agrees with it. It resolved 171 of 175 suspect rows.
+   * sales_orders is deliberately NOT consulted here -- its unit_cost is the
+   * COGS charged, which can be an AVERAGE across lots, so it disagrees with
+   * the purchase record legitimately and would flag correct rows as suspect.
+   *
+   * ⚠️ Chunked at 100 SKUs. PostgREST silently caps a response, so a wide
+   * `.in()` can come back truncated and quietly leave SKUs unchecked.
+   */
+  const fetchPurchaseUnitCosts = async (skus: string[]): Promise<Map<string, number>> => {
+    const out = new Map<string, number>();
+    if (!user?.id || !skus.length) return out;
+    for (let i = 0; i < skus.length; i += 100) {
+      const chunk = skus.slice(i, i + 100);
+      const { data, error } = await supabase
+        .from("created_listings")
+        .select("sku, amount, cost, units, updated_at")
+        .eq("user_id", user.id)
+        .in("sku", chunk)
+        .order("updated_at", { ascending: false });
+      if (error) continue;
+      for (const r of data ?? []) {
+        const sku = (r as { sku: string | null }).sku;
+        if (!sku || out.has(sku)) continue; // newest first, so first wins
+        const amt = Number((r as { amount: unknown }).amount);
+        if (Number.isFinite(amt) && amt > 0) { out.set(sku, amt); continue; }
+        const c = Number((r as { cost: unknown }).cost);
+        const u = Number((r as { units: unknown }).units);
+        if (c > 0 && u > 0) out.set(sku, c / u);
+      }
+    }
+    return out;
+  };
+
+  /**
+   * Accept every pending row that has unsellable units -- EXCEPT the ones whose
+   * stored cost disagrees with what the item was bought for.
+   *
+   * Two things this must always tell the seller before it writes, because this
+   * figure goes on a tax return:
+   *   1. THE MONEY. The old dialog said "226 rows, 1344 units" and never named
+   *      a dollar amount, so there was no way to judge what was being accepted.
+   *   2. WHAT IT REFUSED, and why. A suspect row is skipped rather than
+   *      warned about -- same as a pending row with sellable units, which this
+   *      has always skipped. A warning you can click past is not a guardrail.
+   */
   const acceptPendingUnsellable = async () => {
     if (!user?.id) return;
-    const candidates = filtered.filter(
+    const pending = filtered.filter(
       r => r.status === "pending_review" && (r.unsellable_qty || 0) > 0
     );
-    if (!candidates.length) {
+    if (!pending.length) {
       toast.info("No pending unsellable rows to accept in this view.");
       return;
     }
-    const totalUnits = candidates.reduce((s, r) => s + (r.unsellable_qty || 0), 0);
-    if (!confirm(
-      `Accept ${candidates.length} pending row(s) (${totalUnits} unsellable unit(s)) into your P&L?\n\n` +
-      `Sellable rows in pending_review are intentionally skipped — review them manually.`
-    )) return;
 
-    const tId = toast.loading(`Accepting ${candidates.length} row(s)…`);
+    const checkId = toast.loading("Checking costs against purchase records…");
+    const skus = Array.from(new Set(pending.map(r => r.msku).filter((x): x is string => !!x)));
+    const purchase = await fetchPurchaseUnitCosts(skus);
+    toast.dismiss(checkId);
+
+    const OVERSTATED_AT = 1.5; // 50% over the purchase cost is not rounding
+    const suspect: Array<{ r: DispoRow; real: number }> = [];
+    const clean: DispoRow[] = [];
+    let unchecked = 0;
+    for (const r of pending) {
+      const real = r.msku ? purchase.get(r.msku) : undefined;
+      if (!real || !(real > 0)) { unchecked += 1; clean.push(r); continue; }
+      if ((Number(r.unit_cost) || 0) > real * OVERSTATED_AT) suspect.push({ r, real });
+      else clean.push(r);
+    }
+
+    if (!clean.length) {
+      toast.error(
+        `All ${suspect.length} pending row(s) have a unit cost that disagrees with ` +
+        `their purchase record. Fix the costs first — nothing was accepted.`
+      );
+      return;
+    }
+
+    const units = clean.reduce((n, r) => n + (r.unsellable_qty || 0), 0);
+    const money = clean.reduce((n, r) => n + calcBusinessLoss(r), 0);
+
+    const lines = [
+      `Accept ${clean.length} pending row(s) (${units} unsellable unit(s)) into your P&L?`,
+      ``,
+      `This adds ${fmtUSD(money)} to Inventory Loss.`,
+    ];
+    if (suspect.length) {
+      suspect.sort((a, b) =>
+        (Number(b.r.unit_cost) || 0) * (b.r.unsellable_qty || 0) -
+        (Number(a.r.unit_cost) || 0) * (a.r.unsellable_qty || 0));
+      const skipped = suspect.reduce((n, x) => n + calcBusinessLoss(x.r), 0);
+      lines.push(
+        ``,
+        `SKIPPED — ${suspect.length} row(s) holding ${fmtUSD(skipped)}, because the`,
+        `stored cost is more than 50% above what the item was bought for:`,
+      );
+      for (const x of suspect.slice(0, 6)) {
+        const mult = (Number(x.r.unit_cost) || 0) / x.real;
+        lines.push(
+          `  ${x.r.msku || x.r.asin || "?"} — ${fmtUSD(Number(x.r.unit_cost) || 0)} booked ` +
+          `vs ${fmtUSD(x.real)} on record (${mult.toFixed(mult >= 10 ? 0 : 1)}x)`
+        );
+      }
+      if (suspect.length > 6) lines.push(`  …and ${suspect.length - 6} more`);
+      // NOT "use Backfill costs from Library": that only fills rows whose cost
+      // is already 0, and it matches on ASIN -- which a synced removal row does
+      // not have. It cannot repair a cost that is merely wrong.
+      lines.push(``, `Open each one (pencil icon) and correct its Unit cost, then accept it.`);
+    }
+    if (unchecked) {
+      lines.push(``, `${unchecked} row(s) have no purchase record, so their cost could not be checked.`);
+    }
+    lines.push(``, `Pending rows with sellable units are always skipped — review them manually.`);
+
+    if (!confirm(lines.join("\n"))) return;
+
+    const tId = toast.loading(`Accepting ${clean.length} row(s)…`);
     let ok = 0, fail = 0;
     const nowIso = new Date().toISOString();
     // Chunk updates to keep requests small
-    for (let i = 0; i < candidates.length; i += 50) {
-      const chunk = candidates.slice(i, i + 50);
+    for (let i = 0; i < clean.length; i += 50) {
+      const chunk = clean.slice(i, i + 50);
       const ids = chunk.map(r => r.id);
       const { error } = await supabase
         .from("inventory_dispositions")
@@ -665,7 +778,10 @@ export default function DispositionManagement() {
     }
     toast.dismiss(tId);
     if (fail) toast.error(`Accepted ${ok}, failed ${fail}`);
-    else toast.success(`Accepted ${ok} row(s) into P&L.`);
+    else toast.success(
+      `Accepted ${ok} row(s), ${fmtUSD(money)} into your P&L.` +
+      (suspect.length ? ` ${suspect.length} skipped on cost.` : "")
+    );
     await fetchRows();
   };
 
@@ -906,7 +1022,7 @@ export default function DispositionManagement() {
                 variant="secondary"
                 onClick={acceptPendingUnsellable}
                 className="bg-emerald-600/80 hover:bg-emerald-600 text-white"
-                title="Move all pending_review rows that have unsellable units into your P&L. Sellable pending rows are skipped."
+                title="Move pending rows that have unsellable units into your P&L. Shows you the dollar total first. Skips rows whose cost disagrees with the purchase record, and rows with sellable units — review those individually."
               >
                 Accept pending unsellable ({totals.pendingUnsellableRows})
               </Button>
