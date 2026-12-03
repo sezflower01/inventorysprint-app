@@ -194,6 +194,12 @@ Deno.serve(async (req) => {
         startDate: `${range.mstart}T00:00:00.000Z`,
         endDate: `${range.mend}T23:59:59.999Z`,
         forceRefresh: force,
+        // force must actually mean force. fetch-profit-loss skips any month that
+        // already holds rows (isMonthCached), regardless of forceRefresh, so without
+        // this flag a backfill of a populated month fetched nothing and still
+        // reported success -- which is how a month with missing events stayed missing
+        // even after being "backfilled". See the ignoreMonthCache note over there.
+        ignoreMonthCache: force,
       }),
     });
     const upstreamBody = await r.text();
@@ -270,6 +276,9 @@ Deno.serve(async (req) => {
           startDate: `${range.mstart}T00:00:00.000Z`,
           endDate: `${range.mend}T23:59:59.999Z`,
           forceRefresh: force,
+          // See the note on the other fetch-profit-loss call in this file:
+          // forceRefresh alone does not get past isMonthCached.
+          ignoreMonthCache: force,
         }),
       });
       upstreamStatus = r.status;

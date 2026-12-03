@@ -2218,6 +2218,27 @@ serve(async (req) => {
     const body = (req as any)._parsedBody || await req.json();
     const { startDate, endDate, forceRefresh, continueFromMonth, progressId: providedProgressId } = body;
 
+    // Explicit repair hatch for a month that isMonthCached has frozen.
+    //
+    // `forceRefresh` alone is NOT enough and never was: the skip-loop below runs
+    // unconditionally, so a month already holding rows is skipped no matter what the
+    // caller asked for. That silently defeated admin-backfill-fec-months, which is
+    // precisely the tool meant to repair such a month -- it reported success while
+    // fetching nothing.
+    //
+    // Pass ignoreMonthCache: true to make the skip-loop treat every month in the
+    // requested range as uncached. Intended for a NARROW range (one month), which is
+    // how admin-backfill-fec-months calls it; over a wide range it would re-pull every
+    // month one invocation at a time.
+    //
+    // Re-pulling an already-populated month is safe for shipment events: they are
+    // upserted on (user_id,event_type,event_date,amazon_order_id,asin), never deleted,
+    // so a re-pull can only add what is missing and refresh what is there. The
+    // liquidation/removal/service_fee/adjustment wipe-and-rewrite in processSingleMonth
+    // is unchanged, and it runs only after a non-empty fetch -- an empty or failed
+    // Amazon fetch deletes nothing.
+    const ignoreMonthCache = body.ignoreMonthCache === true;
+
     if (!startDate || !endDate) {
       return new Response(JSON.stringify({ error: 'startDate and endDate are required' }), {
         status: 400,
@@ -2450,6 +2471,10 @@ serve(async (req) => {
 
           while (currentIndex < months.length) {
             const m = months[currentIndex];
+            if (ignoreMonthCache) {
+              console.log(`[skip-loop] ${m.label} → NOT_CACHED reason=ignore_month_cache_requested`);
+              break;
+            }
             const cached = await isMonthCached(supabaseService, userId, m, prefetchArg);
             if (!cached) break;
             currentIndex++;
