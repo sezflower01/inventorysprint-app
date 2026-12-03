@@ -2086,6 +2086,43 @@ async function isMonthCached(
       console.log(`${base} → NOT_CACHED reason=recent_partial_service_fees_may_still_arrive`);
       return false;
     }
+    // A month is NOT complete just because it has rows.
+    //
+    // Amazon posts the month-end subscription/storage service fees ON THE LAST DAY
+    // of the month. Before that, the month classifies as
+    // `recent_partial_service_fees_may_still_arrive` and is re-pulled on every run.
+    // The moment those fees land, `serviceFees` goes 0 -> >0 and we fell through to
+    // CACHED reason=has_rows -- mid-day, while the month was still OPEN. The freezing
+    // run's window ends at `effectiveEndDate` (now - 3 min), so every event Amazon
+    // posted later that same day fell outside it and was NEVER REQUESTED AGAIN.
+    // forceRefresh does not help: the skip-loop that consumes this verdict runs
+    // unconditionally, so a frozen month can only be re-pulled by deleting its rows.
+    //
+    // Confirmed 2026-12-02 against live data: of the aged orders that carry COGS but
+    // have no financial event at all, every one that Amazon demonstrably paid for
+    // (i.e. present in settlement_line_items) posted on the LAST DAY of its month --
+    // 07-31, 08-31, 09-30, 10-31, four months running. November 2026 was the bug
+    // caught in the act: every row stamped created_at = 2026-11-30 and none after,
+    // while the following month's rows were being written normally. So the sync was
+    // healthy and skipping the month as complete.
+    //
+    // Fix: never cache a month until it has been CLOSED for several days. An open
+    // month has a negative ageMs, so this one guard covers both the open month and the
+    // just-closed one, and a closed month's window is [1st, 1st of next) -- complete,
+    // so the tail lands on the re-pull.
+    //
+    // Why 4 and not 1: the guard has to be wider than the gap between month end and
+    // the last late posting, and Amazon is not punctual. 4 days also leaves room to
+    // notice and deploy before a month is lost for good -- a 2-day guard would already
+    // have been too late for November by 2026-12-03.
+    //
+    // Widening maxEndDate would NOT fix this. The 3-minute lag is not the bug; the
+    // permanent freeze is.
+    const MIN_CLOSED_DAYS = 4;
+    if (ageDays < MIN_CLOSED_DAYS) {
+      console.log(`${base} → NOT_CACHED reason=month_not_closed_long_enough min_days=${MIN_CLOSED_DAYS}`);
+      return false;
+    }
     console.log(`${base} → CACHED reason=has_rows`);
     return true;
   } catch (err: any) {
