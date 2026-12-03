@@ -87,7 +87,27 @@ Deno.serve(async (req) => {
     const mstart = `${y}-${String(m).padStart(2, "0")}-01`;
     const lastDay = new Date(y, m, 0).getDate();
     const mend = `${y}-${String(m).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
-    return { mstart, mend };
+    // `mnext` is the FIRST of the following month, and it is what the upstream
+    // endDate must be.
+    //
+    // Why: processSingleMonth wipes the four rewritable event types with
+    //   .gte('event_date', month.start.toISOString().split('T')[0])
+    //   .lt ('event_date', month.end  .toISOString().split('T')[0])
+    // Passing endDate = `${mend}T23:59:59.999Z` makes month.end the LAST DAY, so
+    // that `.lt` EXCLUDES the last day -- the wipe skips it while the re-insert
+    // still covers it. The adjustment rows carry a positional synthetic key
+    // (`ADJ-{date}-{evtIdx}#{itemIdx}`), so a re-fetch generally assigns different
+    // indices, the upsert does not collide with the surviving stale row, and the
+    // last day's adjustments end up counted TWICE.
+    //
+    // Measured 2026-12-03 after re-pulling Jul-Nov: every month had stale last-day
+    // survivors sitting beside fresh duplicates, and for 07-31 and 09-30 the two
+    // sets summed to exactly the same money. The normal cron path never hit this,
+    // because generateMonthChunks already ends a month at the 1st of the next.
+    const mnext = m === 12
+      ? `${y + 1}-01-01`
+      : `${y}-${String(m + 1).padStart(2, "0")}-01`;
+    return { mstart, mend, mnext };
   };
 
   if (action === "status") {
@@ -192,7 +212,7 @@ Deno.serve(async (req) => {
       body: JSON.stringify({
         user_id: targetUserId,
         startDate: `${range.mstart}T00:00:00.000Z`,
-        endDate: `${range.mend}T23:59:59.999Z`,
+        endDate: `${range.mnext}T00:00:00.000Z`,
         forceRefresh: force,
         // force must actually mean force. fetch-profit-loss skips any month that
         // already holds rows (isMonthCached), regardless of forceRefresh, so without
@@ -274,7 +294,7 @@ Deno.serve(async (req) => {
         body: JSON.stringify({
           user_id: targetUserId,
           startDate: `${range.mstart}T00:00:00.000Z`,
-          endDate: `${range.mend}T23:59:59.999Z`,
+          endDate: `${range.mnext}T00:00:00.000Z`,
           forceRefresh: force,
           // See the note on the other fetch-profit-loss call in this file:
           // forceRefresh alone does not get past isMonthCached.
