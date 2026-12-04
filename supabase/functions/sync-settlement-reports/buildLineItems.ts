@@ -36,6 +36,31 @@ export type SettlementHeader = {
   currency?: string;
 };
 
+/**
+ * One distinct (transaction-type, amount-type, amount-description) triple that
+ * `mapSettlementRow` did not recognise, with how many rows carried it and how
+ * much money they moved. This is the whole diagnostic: a rule cannot be written
+ * against a guess about Amazon's field values, and a settlement document is a
+ * one-shot, expiring chance to look at them.
+ */
+export type UnmappedShape = {
+  transaction_type: string;
+  amount_type: string;
+  amount_description: string;
+  rows: number;
+  amount: number;
+};
+
+/** Money rounded to cents, so accumulating floats cannot invent 79.99000000000001. */
+function cents(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+/** The report's own summary row: carries the settlement total, maps to nothing. */
+function isSummaryRow(r: SettlementRow): boolean {
+  return Boolean(r['settlement-id'] && r['total-amount'] && !r['transaction-type']);
+}
+
 export type BuiltReport = SettlementHeader & {
   items: Record<string, unknown>[];
   /** Line items whose posted_date parsed. */
@@ -48,6 +73,38 @@ export type BuiltReport = SettlementHeader & {
    * self-verifying instead of merely "successful".
    */
   postedDatesNull: number;
+  /**
+   * Rows that carried money but matched no rule, so they were NOT stored.
+   *
+   * This is the count that was missing. `settlement_line_items` declares 24
+   * categories and has only ever held 16 -- storage, long-term storage,
+   * removal, disposal and inbound fees, subscription fees, fixed closing fees
+   * and the adjustment catch-all never appeared once. Measured 2026-12-03 over
+   * the 216 USD settlements deposited 2026-03-11..11-30, the stored lines sum
+   * to ~4.75% MORE than the deposits those same settlements actually paid out,
+   * because the charges that pull the total down were dropped here silently.
+   *
+   * The mapper already has rules for all eight, so the rules are not the bug:
+   * the rows never reach them. A non-zero count here means this report is
+   * still losing money lines, and `unmappedShapes` says exactly what to match.
+   */
+  unmappedRows: number;
+  /** Net money on those dropped rows -- the size of what the report is losing. */
+  unmappedAmount: number;
+  /**
+   * The distinct shapes behind `unmappedRows`, costliest first, capped at 50.
+   * Reported faithfully and NOT judged here: a Transfer row is the deposit
+   * itself and maps to nothing on purpose, so the triple identifies it and the
+   * analysis decides. Judging inside this function would hide the one case we
+   * are trying to see.
+   */
+  unmappedShapes: UnmappedShape[];
+  /**
+   * Rows that mapped but were dropped for a zero amount. Benign -- they carry
+   * no money and cannot explain a gap -- but kept separate from unmappedRows,
+   * because conflating a harmless drop with the defect makes both invisible.
+   */
+  mappedZeroAmountRows: number;
 };
 
 /**
@@ -80,11 +137,47 @@ export function buildLineItems(
   const items: Record<string, unknown>[] = [];
   let postedDatesFilled = 0;
   let postedDatesNull = 0;
+  let unmappedRows = 0;
+  let unmappedAmount = 0;
+  let mappedZeroAmountRows = 0;
+  const shapes = new Map<string, UnmappedShape>();
 
   for (const r of rows) {
     const mapped = mapSettlementRow(r);
-    if (!mapped) continue;
-    if (!mapped.amount) continue;
+    if (!mapped) {
+      // Record what was lost, instead of dropping it without trace.
+      // The summary row legitimately maps to nothing, and a row with no money
+      // cannot explain a shortfall -- counting either would bury the signal.
+      if (isSummaryRow(r)) continue;
+      const lost = parseAmount(r.amount);
+      if (!lost) continue;
+      unmappedRows++;
+      unmappedAmount = cents(unmappedAmount + lost);
+      const tt = r['transaction-type'] || '';
+      const at = r['amount-type'] || '';
+      const ad = r['amount-description'] || '';
+      // JSON, not a delimiter: no field value can collide with it, and unlike a
+      // control character it leaves the source reviewable as text.
+      const key = JSON.stringify([tt, at, ad]);
+      const seen = shapes.get(key);
+      if (seen) {
+        seen.rows++;
+        seen.amount = cents(seen.amount + lost);
+      } else if (shapes.size < 200) {
+        shapes.set(key, {
+          transaction_type: tt,
+          amount_type: at,
+          amount_description: ad,
+          rows: 1,
+          amount: cents(lost),
+        });
+      }
+      continue;
+    }
+    if (!mapped.amount) {
+      mappedZeroAmountRows++;
+      continue;
+    }
     const postedDate = parsePostedDate(r);
     if (postedDate) postedDatesFilled++;
     else postedDatesNull++;
@@ -108,5 +201,18 @@ export function buildLineItems(
     });
   }
 
-  return { ...header, items, postedDatesFilled, postedDatesNull };
+  const unmappedShapes = [...shapes.values()]
+    .sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount))
+    .slice(0, 50);
+
+  return {
+    ...header,
+    items,
+    postedDatesFilled,
+    postedDatesNull,
+    unmappedRows,
+    unmappedAmount,
+    unmappedShapes,
+    mappedZeroAmountRows,
+  };
 }

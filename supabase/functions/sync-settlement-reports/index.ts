@@ -398,6 +398,14 @@ async function refetchReport(
     rows_written: built.items.length,
     posted_dates_filled: built.postedDatesFilled,
     posted_dates_null: built.postedDatesNull,
+    // Rows that carried money and matched no rule, so they were not stored.
+    // A settlement document is a one-shot, expiring chance to see what they
+    // look like, so the shapes ride back on the response rather than needing
+    // a second fetch that may no longer be possible.
+    unmapped_rows: built.unmappedRows,
+    unmapped_amount: built.unmappedAmount,
+    unmapped_shapes: built.unmappedShapes,
+    mapped_zero_amount_rows: built.mappedZeroAmountRows,
     totals_recomputed: false,
   };
 }

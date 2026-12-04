@@ -286,3 +286,121 @@ Deno.test('the aggregate filters to USD through the parent report', () => {
   assertStringIncludes(SRC, 'settlement_reports!inner(currency)');
   assertStringIncludes(SRC, ".eq('settlement_reports.currency', 'USD')");
 });
+
+// ── 4. the unmapped-row counter (added 2026-12-03) ───────────────────────
+//
+// WHY THIS EXISTS. `settlement_line_items` declares 24 categories but has only
+// ever stored 16. Storage, long-term storage, removal, disposal and inbound
+// fees, subscription fees, fixed closing fees and the adjustment catch-all have
+// never appeared once. Measured 2026-12-03 over the 216 USD settlements
+// deposited 2026-03-11..11-30: the stored lines sum to ~4.75% MORE than the
+// deposits those same settlements actually paid out, because the charges that
+// would pull the total down were dropped at the `if (!mapped) continue` with
+// no record that anything had been lost.
+//
+// The mapper already HAS rules for all eight of those categories, so the rules
+// are not the bug -- the rows never reach them, and nothing records what the
+// rows actually looked like. That is what makes this a counter and not a
+// rewrite: a correct rule cannot be written against a guess about Amazon's
+// field values, and a settlement document is a one-shot, expiring chance to
+// look. So this ships first, one in-retention report is re-fetched, and the
+// captured shapes say what the rules must match.
+//
+// A Transfer row is the deposit itself and maps to nothing on purpose, so the
+// counter must report shapes faithfully rather than judge them: the triple
+// identifies a transfer, and the analysis -- not this code -- decides.
+
+Deno.test('an unmapped money-bearing row is counted and its shape captured', () => {
+  const rows = [
+    headerRow(US_DATES, 'USD'),
+    saleRow('2026-11-08 12:00:00 UTC'),
+    {
+      'transaction-type': '',
+      'amount-type': 'other-transaction',
+      'amount-description': 'Storage Fee',
+      amount: '-12.34',
+      'posted-date-time': '2026-11-09 12:00:00 UTC',
+    },
+  ];
+  const built = buildLineItems(rows, OPTS);
+
+  assertEquals(built.items.length, 1, 'the unmapped row must still not be stored');
+  assertEquals(built.unmappedRows, 1);
+  assertEquals(built.unmappedAmount, -12.34);
+  assertEquals(built.unmappedShapes.length, 1);
+  assertEquals(built.unmappedShapes[0].transaction_type, '');
+  assertEquals(built.unmappedShapes[0].amount_type, 'other-transaction');
+  assertEquals(built.unmappedShapes[0].amount_description, 'Storage Fee');
+  assertEquals(built.unmappedShapes[0].rows, 1);
+  assertEquals(built.unmappedShapes[0].amount, -12.34);
+});
+
+Deno.test('identical unmapped shapes collapse to one entry and accumulate', () => {
+  const fee = (amount: string) => ({
+    'transaction-type': '',
+    'amount-type': 'other-transaction',
+    'amount-description': 'Subscription Fee',
+    amount,
+    'posted-date-time': '2026-11-09 12:00:00 UTC',
+  });
+  const built = buildLineItems([headerRow(US_DATES, 'USD'), fee('-39.99'), fee('-39.99'), fee('-0.01')], OPTS);
+
+  assertEquals(built.unmappedRows, 3);
+  assertEquals(built.unmappedShapes.length, 1, 'one triple, not three');
+  assertEquals(built.unmappedShapes[0].rows, 3);
+  // -79.99, and specifically not a float artefact.
+  assertEquals(built.unmappedShapes[0].amount, -79.99);
+  assertEquals(built.unmappedAmount, -79.99);
+});
+
+Deno.test('the summary row is never counted as an unmapped drop', () => {
+  // The header carries total-amount but no transaction-type, so it maps to
+  // nothing. Counting it would put a phantom shape on every single report.
+  const built = buildLineItems([headerRow(US_DATES, 'USD'), saleRow('2026-11-08 12:00:00 UTC')], OPTS);
+  assertEquals(built.unmappedRows, 0);
+  assertEquals(built.unmappedShapes.length, 0);
+  assertEquals(built.unmappedAmount, 0);
+});
+
+Deno.test('a mapped row dropped for zero amount is counted separately, not as unmapped', () => {
+  // These two drops mean different things: a zero-amount row carries no money
+  // and cannot explain a gap, while an unmapped row is the defect. Conflating
+  // them would make the diagnostic useless.
+  const built = buildLineItems([
+    headerRow(US_DATES, 'USD'),
+    saleRow('2026-11-10 12:00:00 UTC', '0.00'),
+  ], OPTS);
+
+  assertEquals(built.items.length, 0);
+  assertEquals(built.unmappedRows, 0, 'it mapped -- it is not an unmapped row');
+  assertEquals(built.mappedZeroAmountRows, 1);
+});
+
+Deno.test('an unmapped row with no amount is not counted as money lost', () => {
+  const built = buildLineItems([
+    headerRow(US_DATES, 'USD'),
+    { 'transaction-type': 'Transfer', 'amount-type': '', 'amount-description': '', amount: '0.00' },
+  ], OPTS);
+  assertEquals(built.unmappedRows, 0);
+  assertEquals(built.unmappedAmount, 0);
+});
+
+Deno.test('shapes are ordered by money at stake, biggest first', () => {
+  const shape = (ad: string, amount: string) => ({
+    'transaction-type': '', 'amount-type': 'other-transaction',
+    'amount-description': ad, amount,
+    'posted-date-time': '2026-11-09 12:00:00 UTC',
+  });
+  const built = buildLineItems([
+    headerRow(US_DATES, 'USD'),
+    shape('Small Fee', '-1.00'),
+    shape('Big Fee', '-500.00'),
+    shape('Middling Fee', '-50.00'),
+  ], OPTS);
+
+  assertEquals(
+    built.unmappedShapes.map((s) => s.amount_description),
+    ['Big Fee', 'Middling Fee', 'Small Fee'],
+    'the caller reads the top of this list first, so the costliest shape must be there',
+  );
+});

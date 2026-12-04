@@ -137,6 +137,12 @@ export function mapSettlementRow(row: SettlementRow): Mapped | null {
   const fid = (row['fulfillment-id'] || '').toUpperCase().trim();
   const amount = parseAmount(row.amount);
 
+  // The fee's NAME is not reliably in amount-description. Measured 2026-12-03
+  // on a live USD report: an FBAFees row carries "FBA Removal Order: Return
+  // Fee" in amount-TYPE and only "Base fee" in amount-description, so every
+  // keyword rule that read `ad` alone was blind to it. Match against both.
+  const feeName = `${at} ${ad}`;
+
   if (!amount && !tt) return null;
 
   // === SALES ===
@@ -165,7 +171,9 @@ export function mapSettlementRow(row: SettlementRow): Mapped | null {
   }
 
   // === FEES (Order/Refund-related) ===
-  if (at === 'itemfees' && ad === 'commission') {
+  if (at === 'itemfees' && (ad === 'commission' || ad === 'refundcommission')) {
+    // RefundCommission is the commission adjustment on a refund -- 19 rows on
+    // one sampled report. It belongs with Amazon's cut, not in a misc bucket.
     return { category: 'referral_fees', amount };
   }
   if (at === 'itemfees' && (ad.includes('fbaperunitfulfillment') || ad === 'fbaperunitfulfillmentfee')) {
@@ -182,26 +190,50 @@ export function mapSettlementRow(row: SettlementRow): Mapped | null {
   }
 
   // === SERVICE FEES (the critical missing piece for InventoryLab parity) ===
-  if (tt === 'servicefee' || tt === 'service fee' || at === 'servicefee') {
-    if (ad.includes('storage') && ad.includes('long')) {
-      return { category: 'fba_long_term_storage_fees', amount };
+  // THE ONE STRING THAT COST ~4.75%. Amazon sends transaction-type
+  // "other-transaction" for account-level charges. This branch tested for
+  // 'servicefee' and the final catch-all for exactly 'other', so NOTHING
+  // matched and every storage, inbound, removal, disposal and subscription fee
+  // fell through to `return null` and was dropped without trace. That is why
+  // settlement_line_items declared 24 categories and only ever held 16, and
+  // why its stored lines overshot the deposits they came from.
+  // Verified live 2026-12-03, not inferred from the flat-file docs.
+  if (
+    tt === 'servicefee' || tt === 'service fee' || at === 'servicefee' ||
+    tt === 'other-transaction' || tt === 'other' || tt === 'other transaction' ||
+    tt === 'fbafees' || tt === 'fba fees'
+  ) {
+    // A reimbursement arriving on this transaction-type must not be taken as a
+    // fee: the reimbursements rule lives further down, so fall through to it.
+    if (!feeName.includes('reimbursement')) {
+      if (feeName.includes('storage') && feeName.includes('long')) {
+        return { category: 'fba_long_term_storage_fees', amount };
+      }
+      if (feeName.includes('storage')) {
+        return { category: 'fba_storage_fees', amount };
+      }
+      if (feeName.includes('removal')) {
+        return { category: 'fba_removal_fees', amount };
+      }
+      if (feeName.includes('disposal')) {
+        return { category: 'fba_disposal_fees', amount };
+      }
+      if (feeName.includes('inbound')) {
+        return { category: 'fba_inbound_fees', amount };
+      }
+      if (feeName.includes('subscription')) {
+        return { category: 'subscription_fees', amount };
+      }
+      // Buy Shipping labels bought through Amazon. Its own category rather
+      // than other_fees, so a real cost is not buried in an adjustments
+      // bucket. It cannot double count in the P&L: that report's FBM label
+      // line comes from sales_orders via get_monthly_fbm_label_cost, never
+      // from settlement lines.
+      if (feeName.includes('shipping label')) {
+        return { category: 'fbm_shipping_label_fee', amount };
+      }
+      return { category: 'other_fees', amount };
     }
-    if (ad.includes('storage')) {
-      return { category: 'fba_storage_fees', amount };
-    }
-    if (ad.includes('removal')) {
-      return { category: 'fba_removal_fees', amount };
-    }
-    if (ad.includes('disposal')) {
-      return { category: 'fba_disposal_fees', amount };
-    }
-    if (ad.includes('inbound')) {
-      return { category: 'fba_inbound_fees', amount };
-    }
-    if (ad.includes('subscription')) {
-      return { category: 'subscription_fees', amount };
-    }
-    return { category: 'other_fees', amount };
   }
 
   // === FBA WAREHOUSE FEES (top-level transaction-type categories) ===
@@ -233,12 +265,24 @@ export function mapSettlementRow(row: SettlementRow): Mapped | null {
   if (at === 'itemwithheldtax' || ad === 'marketplacefacilitatortax-principal') {
     return { category: 'marketplace_facilitator_tax', amount };
   }
-  if (at === 'itemprice' && ad === 'tax') {
+  // ShippingTax and GiftWrapTax are both tax on the item price, and an
+  // equality test on 'tax' missed both. The facilitator-tax rule above is
+  // checked first, so it still wins on MarketplaceFacilitatorTax-Principal.
+  if (at === 'itemprice' && ad.includes('tax')) {
     return { category: 'sales_tax_collected', amount };
   }
 
   // === OTHER (catch-all for adjustments, chargebacks, misc service fees) ===
   if (tt === 'adjustment' || tt === 'other') {
+    return { category: 'other_fees', amount };
+  }
+
+  // LAST RESORT, and deliberately last. An ItemFees row we do not recognise is
+  // still money Amazon charged (GiftwrapChargeback was one), so booking it as
+  // other_fees is closer to the truth than dropping it. It sits here, below
+  // liquidations, because placed any earlier it would swallow
+  // liquidations_brokerage_fee.
+  if (at === 'itemfees') {
     return { category: 'other_fees', amount };
   }
 
@@ -253,4 +297,5 @@ export const SETTLEMENT_CATEGORIES = [
   'fba_removal_fees','fba_disposal_fees','fba_inbound_fees',
   'subscription_fees','other_fees','liquidations','liquidations_brokerage_fee',
   'reimbursements','marketplace_facilitator_tax','sales_tax_collected',
+  'fbm_shipping_label_fee',
 ];
