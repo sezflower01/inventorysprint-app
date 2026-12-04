@@ -621,7 +621,16 @@ const dedupeSalesRowsForLiveTotals = <T extends { order_id?: string | null; asin
 
 
 /* ── page component ── */
-export type TimeRangeKey = "today" | "yesterday" | "week" | "month" | "last_month" | "year";
+// "m01".."m12" are the twelve calendar months of the CURRENT year, added so a
+// month can be picked directly instead of only via Last Month. They are keys,
+// not dates: resolveTimeRange below is still the only place a key becomes a
+// range, which is what keeps every fetch on this page consistent.
+export type TimeRangeKey =
+  | "today" | "yesterday" | "week" | "month" | "last_month" | "year"
+  | "m01" | "m02" | "m03" | "m04" | "m05" | "m06"
+  | "m07" | "m08" | "m09" | "m10" | "m11" | "m12";
+const MONTH_RANGE_KEYS = ["m01","m02","m03","m04","m05","m06","m07","m08","m09","m10","m11","m12"] as const;
+const isMonthRange = (k: TimeRangeKey): boolean => (MONTH_RANGE_KEYS as readonly string[]).includes(k);
 // Cheap, fast-changing ranges get a snappy background poll; heavier
 // reconciled ranges (Week/Month/Last Month/Year) get a much slower one --
 // see the poll effect further down for why.
@@ -661,6 +670,21 @@ function resolveTimeRange(timeRange: TimeRangeKey): { rangeStart: string; rangeE
       rangeStart: `${lmYear}-${mm}-01`,
       rangeEnd: `${lmYear}-${mm}-${String(lastDay).padStart(2, "0")}`,
       label: `${MONTH_LABELS_LS[lmMonth - 1]} ${lmYear}`,
+    };
+  }
+  if (isMonthRange(timeRange)) {
+    // A named month is the WHOLE calendar month, except the month in progress,
+    // which ends today. Two reasons that clamp is not cosmetic: a rangeEnd in
+    // the future would make the Dec button disagree with This Month for the
+    // same days, and the month-in-progress is the one whose later days cannot
+    // have orders yet, so querying them only widens the scan.
+    const m = Number(timeRange.slice(1));
+    const mm = String(m).padStart(2, "0");
+    const lastDay = new Date(ptYear, m, 0).getDate();
+    return {
+      rangeStart: `${ptYear}-${mm}-01`,
+      rangeEnd: m === ptMonth ? todayStr : `${ptYear}-${mm}-${String(lastDay).padStart(2, "0")}`,
+      label: `${MONTH_LABELS_LS[m - 1]} ${ptYear}`,
     };
   }
   return {
@@ -1993,6 +2017,10 @@ const LiveSales = ({
   const hasChartData = dailySales.length > 0;
   const shouldHoldRevenue = todayRevenueStatus === "preparing" && timeRange === "today" && todaySummary.revenue <= 0;
   const periodLabel = resolveTimeRange(timeRange).label;
+  // Months after the current one are disabled rather than hidden, so the row
+  // is always twelve buttons wide and a month does not move position as the
+  // year advances.
+  const [currentYear, currentMonthNo] = getLocalDateStr(new Date()).split("-").map(Number);
   const periodLabelLower = periodLabel.toLowerCase();
 
   return (
@@ -2075,6 +2103,37 @@ const LiveSales = ({
                     {lbl}
                   </button>
                 ))}
+              </div>
+
+              {/* Month picker — Jan..Dec of the current year. Its own group so it
+                  wraps to a second line on narrow screens instead of squeezing
+                  the presets above it. */}
+              <div
+                className="flex items-center gap-0.5 rounded-xl border border-border bg-background p-0.5 shadow-sm"
+                title={`Pick a single month of ${currentYear}`}
+              >
+                {MONTH_RANGE_KEYS.map((val, idx) => {
+                  const isFuture = idx + 1 > currentMonthNo;
+                  return (
+                    <button
+                      key={val}
+                      disabled={isFuture}
+                      onClick={() => { setIsSwitchingRange(true); setTimeRange(val); }}
+                      title={isFuture
+                        ? `${MONTH_LABELS_LS[idx]} ${currentYear} has not started yet`
+                        : `${MONTH_LABELS_LS[idx]} ${currentYear}`}
+                      className={`px-2 py-1 rounded-lg text-xs font-semibold transition-all ${
+                        timeRange === val
+                          ? "bg-primary text-primary-foreground shadow-md"
+                          : isFuture
+                            ? "text-muted-foreground/40 cursor-not-allowed"
+                            : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+                      }`}
+                    >
+                      {MONTH_LABELS_LS[idx]}
+                    </button>
+                  );
+                })}
               </div>
 
               {/* Chart-source toggle — mirrors P&L Reconciled / Estimated wording */}
@@ -2751,7 +2810,7 @@ const LiveSales = ({
             {/* Selling Today */}
             <div className="rounded-xl border border-border bg-card">
               <div className="px-4 py-3 border-b border-border flex items-baseline justify-between">
-                <h2 className="text-lg font-bold text-foreground">🛒 {timeRange === "today" ? "Selling Today" : timeRange === "yesterday" ? "Sold Yesterday" : timeRange === "week" ? "Selling This Week" : timeRange === "last_month" ? `Sold ${periodLabel}` : timeRange === "year" ? "Sold This Year" : "Sold This Month"}</h2>
+                <h2 className="text-lg font-bold text-foreground">🛒 {timeRange === "today" ? "Selling Today" : timeRange === "yesterday" ? "Sold Yesterday" : timeRange === "week" ? "Selling This Week" : timeRange === "last_month" || isMonthRange(timeRange) ? `Sold ${periodLabel}` : timeRange === "year" ? "Sold This Year" : "Sold This Month"}</h2>
                 <span className="text-[10px] text-muted-foreground/70">
                   Business date: {getLocalDateStr()} · Now in PT: {new Date().toLocaleString("en-US", { timeZone: LIVE_SALES_TZ, hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true })}
                 </span>
