@@ -47,6 +47,39 @@ import ReplacementCogsChip from "@/components/sales/ReplacementCogsChip";
 import { fetchPromotionDeductions } from "@/lib/sales/promotionDeductions";
 
 
+/**
+ * Per-ASIN fee and cost totals for the selected period.
+ *
+ * costedUnits / uncostedUnits exist so a UNIT cost can be shown honestly.
+ * Dividing `cost` by the row's unit count would be wrong twice over:
+ *
+ *   1. a unit whose COGS does not resolve contributes 0 to `cost` but still
+ *      counts as a unit, so the average would drift toward zero and read as
+ *      "this got cheaper" when it actually means "we don't know what it cost";
+ *   2. `cost` is accumulated here, from sales_orders, while the row's `units`
+ *      comes from the separate product-breakdown query. Dividing one
+ *      aggregation by another is how two figures that should agree drift
+ *      apart.
+ *
+ * So the average is cost over the units that actually carried a cost, and the
+ * uncosted ones are reported separately rather than silently folded in.
+ * minUnitCost/maxUnitCost show when a single ASIN was bought at several
+ * different prices, where one average hides the spread.
+ */
+type AsinFeeCost = {
+  fees: number;
+  cost: number;
+  costedUnits: number;
+  uncostedUnits: number;
+  minUnitCost: number | null;
+  maxUnitCost: number | null;
+  feesMissing?: boolean;
+  missingMarkets?: string[];
+};
+const EMPTY_FEE_COST: AsinFeeCost = {
+  fees: 0, cost: 0, costedUnits: 0, uncostedUnits: 0, minUnitCost: null, maxUnitCost: null,
+};
+
 interface SalesRow {
   asin: string;
   title: string | null;
@@ -767,7 +800,7 @@ const LiveSales = ({
   const isSalesReport = title === "Sales Report";
   const [todayRefunds, setTodayRefunds] = useState({ count: 0, amount: 0 });
   const [periodFeesCost, setPeriodFeesCost] = useState({ fees: 0, cost: 0 });
-  const [feesCostByAsin, setFeesCostByAsin] = useState<Record<string, { fees: number; cost: number; feesMissing?: boolean; missingMarkets?: string[] }>>({});
+  const [feesCostByAsin, setFeesCostByAsin] = useState<Record<string, AsinFeeCost>>({});
   // Settlement-level adjustments from financial_events_cache that are NOT part
   // of per-order fees already in sales_orders (referral / FBA / variable+fixed
   // closing). Includes storage, removals, inbound transport, reimbursements,
@@ -1089,7 +1122,7 @@ const LiveSales = ({
 
         let totalFees = 0;
         let totalCost = 0;
-        const perAsin: Record<string, { fees: number; cost: number; feesMissing?: boolean; missingMarkets?: string[] }> = {};
+        const perAsin: Record<string, AsinFeeCost> = {};
         for (const row of deduped) {
           const asin = String(row.asin || "").trim();
           const sku = String((row as any).sku || (row as any).seller_sku || "").trim();
@@ -1147,9 +1180,19 @@ const LiveSales = ({
           totalFees += feesUsd;
           totalCost += lineCost;
           if (asin) {
-            const cur = perAsin[asin] || { fees: 0, cost: 0 };
+            const cur = perAsin[asin] || { ...EMPTY_FEE_COST };
             cur.fees += feesUsd;
             cur.cost += lineCost;
+            // unitCost is already per-unit here (cogsResolver resolved it before
+            // lineCost multiplied it up), so no division is needed to recover
+            // it and no lot-total/per-unit ambiguity can creep in.
+            if (unitCost > 0) {
+              cur.costedUnits += qty;
+              cur.minUnitCost = cur.minUnitCost === null ? unitCost : Math.min(cur.minUnitCost, unitCost);
+              cur.maxUnitCost = cur.maxUnitCost === null ? unitCost : Math.max(cur.maxUnitCost, unitCost);
+            } else {
+              cur.uncostedUnits += qty;
+            }
             if (feeCacheMissingNonUs) {
               cur.feesMissing = true;
               const mp = String(row.marketplace || "").trim().toUpperCase();
@@ -3004,7 +3047,7 @@ const LiveSales = ({
                       </div>
                       {/* Fees */}
                       {(() => {
-                        const fc = feesCostByAsin[row.asin] || { fees: 0, cost: 0 } as { fees: number; cost: number; feesMissing?: boolean; missingMarkets?: string[] };
+                        const fc = feesCostByAsin[row.asin] || EMPTY_FEE_COST;
                         const feesMissing = !!fc.feesMissing;
                         const profit = feesMissing ? null : row.revenue - fc.fees - fc.cost;
                         const roi = feesMissing ? null : (fc.cost > 0 && profit !== null ? (profit / fc.cost) * 100 : null);
@@ -3028,6 +3071,45 @@ const LiveSales = ({
                                 {fc.cost > 0 ? '−' : ''}{homeCurrencySymbol}{(fc.cost * homeRate).toFixed(2)}
                               </p>
                               <p className="text-[10px] uppercase text-muted-foreground">cogs</p>
+                            </div>
+                            {/* Unit cost — what one unit cost to buy. */}
+                            <div className="text-right flex-shrink-0 w-24">
+                              {(() => {
+                                if (fc.costedUnits <= 0) {
+                                  return (
+                                    <>
+                                      <p className="text-sm font-bold tabular-nums text-muted-foreground"
+                                         title={fc.uncostedUnits > 0
+                                           ? `No COGS on record for ${fc.uncostedUnits} unit${fc.uncostedUnits === 1 ? "" : "s"} of this ASIN in this period.`
+                                           : "No costed units in this period."}>—</p>
+                                      <p className="text-[10px] uppercase text-muted-foreground">unit cost</p>
+                                    </>
+                                  );
+                                }
+                                const avgUnit = fc.cost / fc.costedUnits;
+                                const varies = fc.minUnitCost !== null && fc.maxUnitCost !== null
+                                  && Math.round(fc.minUnitCost * 100) !== Math.round(fc.maxUnitCost * 100);
+                                const parts: string[] = [
+                                  `${homeCurrencySymbol}${(avgUnit * homeRate).toFixed(2)} per unit over ${fc.costedUnits} costed unit${fc.costedUnits === 1 ? "" : "s"}.`,
+                                ];
+                                if (varies) {
+                                  parts.push(`Bought at several prices: ${homeCurrencySymbol}${(fc.minUnitCost! * homeRate).toFixed(2)} to ${homeCurrencySymbol}${(fc.maxUnitCost! * homeRate).toFixed(2)}, so this is the weighted average.`);
+                                }
+                                if (fc.uncostedUnits > 0) {
+                                  parts.push(`Excludes ${fc.uncostedUnits} unit${fc.uncostedUnits === 1 ? "" : "s"} with no COGS on record — those are not averaged in, so this is not diluted toward zero.`);
+                                }
+                                return (
+                                  <>
+                                    <p className="text-sm font-bold tabular-nums text-blue-400" title={parts.join(" ")}>
+                                      {homeCurrencySymbol}{(avgUnit * homeRate).toFixed(2)}
+                                      {varies && <span className="text-muted-foreground font-normal"> ~</span>}
+                                    </p>
+                                    <p className="text-[10px] uppercase text-muted-foreground" title={parts.join(" ")}>
+                                      unit cost{fc.uncostedUnits > 0 ? <span className="text-amber-500"> ({fc.costedUnits}/{fc.costedUnits + fc.uncostedUnits})</span> : null}
+                                    </p>
+                                  </>
+                                );
+                              })()}
                             </div>
                             <div className="text-right flex-shrink-0 w-24">
                               {profit === null ? (
