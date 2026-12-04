@@ -132,7 +132,20 @@ export function parsePostedDate(row: SettlementRow): string | null {
  */
 export function mapSettlementRow(row: SettlementRow): Mapped | null {
   const tt = (row['transaction-type'] || '').toLowerCase().trim();
-  const at = (row['amount-type'] || '').toLowerCase().trim();
+  const atRaw = (row['amount-type'] || '').toLowerCase().trim();
+  // Amazon sends BOTH "ItemFee" and "ItemFees" in this column for the same
+  // kind of row, and every item-fee rule below was written against the plural
+  // only. Measured 2026-12-04 by re-fetching the entire 90-day retention
+  // window with the unmapped-row counter on: 10 rows across 4 settlements
+  // carried the singular, and since nothing matched them they were dropped
+  // without trace -- including Commission and FBAPerUnitFulfillmentFee, the
+  // two largest fees there are. Small per report ($7.11 to $35.00) but they
+  // are exactly why those four reports' lines did not tie their deposit.
+  //
+  // Folded together ONCE, here, rather than by widening each of the six rules:
+  // a seventh rule added later would otherwise reintroduce the same hole, and
+  // this bug already survived because the typo had to be repeated to be seen.
+  const at = atRaw === 'itemfee' ? 'itemfees' : atRaw;
   const ad = (row['amount-description'] || '').toLowerCase().trim();
   const fid = (row['fulfillment-id'] || '').toUpperCase().trim();
   const amount = parseAmount(row.amount);
@@ -168,6 +181,27 @@ export function mapSettlementRow(row: SettlementRow): Mapped | null {
   }
   if (tt === 'refund' && at === 'promotion') {
     return { category: 'promotional_rebate_refunds', amount };
+  }
+  // Money the customer does NOT get back when they return something: a
+  // restocking charge, and return postage recovered from them. Both arrive on
+  // a Refund transaction as ItemPrice, and both are POSITIVE -- they reduce
+  // what the refund costs us.
+  //
+  // Deliberately NOT folded into 'refunds'. A refund line is money going out;
+  // netting a retained charge into it would understate both sides and make
+  // "what did returns cost" unanswerable from this table. Named *_income so
+  // the direction is explicit, because every other `*_fee(s)` category here is
+  // money paid TO Amazon and a reader could reasonably assume the sign.
+  //
+  // Measured 2026-12-04 over the full retention window: 5 restocking rows and
+  // 2 return-shipping rows, $1.55 to $6.40 each. Small, but they are the whole
+  // reason 6 of the 59 USD reports came up SHORT against their own deposit --
+  // short, not over, because these are credits rather than fees.
+  if (tt === 'refund' && at === 'itemprice' && ad === 'restockingfee') {
+    return { category: 'restocking_fee_income', amount };
+  }
+  if (tt === 'refund' && at === 'itemprice' && ad === 'returnshipping') {
+    return { category: 'return_shipping_income', amount };
   }
 
   // === FEES (Order/Refund-related) ===
@@ -298,4 +332,6 @@ export const SETTLEMENT_CATEGORIES = [
   'subscription_fees','other_fees','liquidations','liquidations_brokerage_fee',
   'reimbursements','marketplace_facilitator_tax','sales_tax_collected',
   'fbm_shipping_label_fee',
+  // Positive: retained from the customer on a return, not paid to Amazon.
+  'restocking_fee_income','return_shipping_income',
 ];
