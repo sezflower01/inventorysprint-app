@@ -1698,7 +1698,21 @@ export default function MonthlyPLBreakdown({ year, refreshKey = 0, onCogsBaseTot
           <div className="flex flex-col items-end">
             <span className="text-[11px] uppercase tracking-wide text-muted-foreground font-medium">Total Expenses</span>
             {(() => {
-              const trueTotal = Math.abs(grand.expenses) + totalCogsGrandTotal + opExpensesGrandTotal + inventoryLossGrandTotal;
+              // fbmLabelGrandTotal is in this sum because Net Profit already
+              // subtracts it (see monthTotals: `- (fbmLabelMonthly[i] || 0)`
+              // in BOTH branches) while `grand.expenses` does not -- that is
+              // `sum(effectiveExpenseRows)`, and the FBM label has no RowDef,
+              // because it comes from sales_orders rather than from the
+              // breakdown RPC. Leaving it out made this tile disagree with the
+              // Net Profit printed beside it by exactly the year's label
+              // spend -- confirmed against get_monthly_fbm_label_cost on
+              // 2026-12-04, where the shortfall matched that RPC's annual
+              // total to the cent.
+              //
+              // No double count is possible: a figure absent from
+              // effectiveExpenseRows cannot already be inside grand.expenses.
+              // If the FBM label ever gains a RowDef, REMOVE it from here.
+              const trueTotal = Math.abs(grand.expenses) + totalCogsGrandTotal + opExpensesGrandTotal + inventoryLossGrandTotal + fbmLabelGrandTotal;
               return (
                 <span className="text-2xl font-extrabold tabular-nums text-foreground">
                   {fmt(-trueTotal, true)}
