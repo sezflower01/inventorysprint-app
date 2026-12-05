@@ -171,3 +171,41 @@ Deno.test("a non-USD event-level charge keeps its currency for conversion", () =
   const charges = adjustmentCharges({ AdjustmentAmount: money(-1.11, "CAD") });
   assertEquals(charges[0].currency, "CAD");
 });
+
+// ---------------------------------------------------------------------------
+// Postage CREDITS. Added 2026-12-05 after a dry run of August tied to Amazon
+// to the cent while this case was still wrong, because August contains no
+// credits. Mar-Nov 2026 holds 7 of them out of 333 Shipping Services rows, so
+// abs() was overstating the label cost by twice their total -- immaterial in
+// size, but a sign error, and a backfill freezes it in.
+//
+// The amounts below are synthetic, like the rest of this file.
+// ---------------------------------------------------------------------------
+
+Deno.test("a postage CREDIT reduces the cost instead of adding to it", () => {
+  // Amazon refunds part of a label as a POSITIVE amount. abs() booked that as
+  // an extra charge, i.e. wrong by twice the credit.
+  const charges = adjustmentCharges({
+    AdjustmentType: "PostageBilling_PostageAdjustment",
+    AdjustmentAmount: money(2.50),
+  });
+  assertEquals(charges.length, 1);
+  const route = routeAdjustment("PostageBilling_PostageAdjustment", charges[0].rawAmount);
+  assertEquals(route?.column, "fbm_shipping_label_fee");
+  assertEquals(route?.postage, true);
+  assertEquals(route?.value, -2.50);
+});
+
+Deno.test("a postage charge and an equal credit cancel", () => {
+  // The property that matters: the column must be a running total that a
+  // credit can bring back down, not a monotonically growing magnitude.
+  const charge = routeAdjustment("PostageBilling_Postage", -4.00);
+  const credit = routeAdjustment("PostageBilling_PostageAdjustment", 4.00);
+  assertEquals((charge?.value ?? 0) + (credit?.value ?? 0), 0);
+});
+
+Deno.test("a postage charge is still a positive cost", () => {
+  // Guards the fix against being 'simplified' back to abs() or to a bare
+  // amount: a charge arrives negative and must land positive.
+  assertEquals(routeAdjustment("PostageBilling_Postage", -3.25)?.value, 3.25);
+});

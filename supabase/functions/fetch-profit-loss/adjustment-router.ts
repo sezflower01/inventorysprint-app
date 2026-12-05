@@ -205,12 +205,28 @@ export function routeAdjustment(
 ): AdjustmentRoute | null {
   const t = String(adjustmentTypeRaw ?? "").toUpperCase();
 
-  // Amazon-purchased postage billed back to the seller. Magnitude, because the
-  // column is a fee. Uses the SAME predicate the sync has always used -- it
-  // matches six spellings, not just POSTAGE_BILLING, and narrowing it here
-  // would have quietly reclassified SAFE-T and Buy Shipping charges.
+  // Amazon-purchased postage billed back to the seller. Uses the SAME predicate
+  // the sync has always used -- it matches six spellings, not just
+  // POSTAGE_BILLING, and narrowing it here would have quietly reclassified
+  // SAFE-T and Buy Shipping charges.
+  //
+  // NEGATED, NOT abs(). The column is a cost, and Amazon sends a charge as a
+  // NEGATIVE amount, so -amount turns a charge into a positive cost. It also
+  // keeps a CREDIT working: Amazon refunds part of a label as a POSITIVE
+  // amount, which must REDUCE the cost, and abs() booked it as an extra charge
+  // instead -- wrong by twice the credit.
+  //
+  // This was abs() until 2026-12-05. Measured over Mar-Nov 2026 in Amazon's
+  // Unified report: of 333 `type = Shipping Services` rows, 7 are positive, so
+  // the old code overstated the label cost by twice their total -- only a few
+  // dollars over nine months, but it is a sign error, and a backfill freezes
+  // it in.
+  //
+  // August 2026 happens to contain NO credits, which is why a dry run of that
+  // month tied to Amazon to the cent with abs() still in place. Do not take a
+  // single-month tie as evidence this branch is right.
   if (isFbmShippingLabelReason(t)) {
-    return { eventType: "adjustment", column: "fbm_shipping_label_fee", value: Math.abs(amount), postage: true, viaCatchAll: false };
+    return { eventType: "adjustment", column: "fbm_shipping_label_fee", value: -amount, postage: true, viaCatchAll: false };
   }
 
   if (t.includes("LIQUIDATION")) {
