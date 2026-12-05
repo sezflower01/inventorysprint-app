@@ -218,3 +218,49 @@ Deno.test("every mapped branch reports viaCatchAll false", () => {
     assertEquals(routeAdjustment(t, amt)?.viaCatchAll, false, `${t} must not read as catch-all`);
   }
 });
+
+// ── The separator bug that left the P&L's label field at zero ─────────────
+//
+// isFbmShippingLabelReason tested for 'shippingservice' as a bare substring,
+// so only Amazon's unspaced spelling matched. The spaced and underscored
+// spellings -- which Amazon also sends -- fell through, and the P&L's
+// fbm_shipping_label_fee read zero for every month of 2026.
+
+Deno.test("all the spellings Amazon sends for a label reason match", () => {
+  for (const r of [
+    "ShippingServices", "Shipping Services", "SHIPPING_SERVICES", "shipping-services",
+    "ShippingLabelPurchase", "Shipping Label Purchased through Amazon",
+    "BuyShipping", "Buy Shipping", "BUY_SHIPPING",
+    "Postage", "ReturnPostageBilling", "POSTAGE_BILLING",
+  ]) {
+    assertEquals(isFbmShippingLabelReason(r), true, r);
+  }
+});
+
+Deno.test("SAFE-T keeps matching in both the hyphenated and folded forms", () => {
+  // 'safe-t' normalises to 'safet', so folding separators in would have broken
+  // an exact-match rule written against the hyphen. Both must hold.
+  for (const r of ["safe-t", "SAFE-T", "SAFE_T", "safet", "safe-t claim"]) {
+    assertEquals(isFbmShippingLabelReason(r), true, r);
+  }
+});
+
+Deno.test("normalising does not widen the matcher onto unrelated reasons", () => {
+  for (const r of [
+    "Subscription", "Commission", "FBAPerUnitFulfillmentFee", "FBA storage fee",
+    "FBA Inventory Reimbursement - Lost:Warehouse", "ShippingChargeback",
+    "", null, undefined,
+  ]) {
+    assertEquals(isFbmShippingLabelReason(r as string), false, String(r));
+  }
+});
+
+Deno.test("a label reason still routes to fbm_shipping_label_fee after the fix", () => {
+  // The spaced spelling is the one that used to miss; it must now land in the
+  // label column rather than the catch-all.
+  const r = routeAdjustment("SHIPPING_SERVICES", -3.33);
+  assertEquals(r?.column, "fbm_shipping_label_fee");
+  assertEquals(r?.value, 3.33, "stored as a magnitude: the column is a fee");
+  assertEquals(r?.postage, true);
+  assertEquals(r?.viaCatchAll, false);
+});

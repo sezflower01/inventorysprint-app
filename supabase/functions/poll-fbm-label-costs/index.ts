@@ -36,6 +36,7 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { convertCurrency } from "../_shared/fx-utils.ts";
 import { waitForApiToken } from "../_shared/rate-limiter.ts";
+import { harvestLabelCosts, type HarvestedLabel } from "./label-harvest.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -48,6 +49,15 @@ const MAX_ATTEMPTS = 60;
 const WINDOW_DAYS = 7;          // default; override per-call with windowDays
 const MAX_WINDOW_DAYS = 400;
 const INTER_ORDER_DELAY_MS = 900;
+
+// ---- Range-sweep mode ----
+// A sweep pages /finances/v0/financialEvents once and writes EVERY label
+// charge in the window, instead of re-paging the same window per order. Bounded
+// by pages rather than by orders, because one page can carry any number of them.
+const SWEEP_DEFAULT_DAYS = 45;
+const SWEEP_MAX_DAYS = 120;
+const SWEEP_MAX_PAGES = 150;
+const SWEEP_ID_BATCH = 150;   // PostgREST .in() list size -- see [[postgrest-caps-limit-silently]]
 
 const MARKETPLACE_IDS: Record<string, string> = {
   US: "ATVPDKIKX0DER",
@@ -279,6 +289,163 @@ async function tryFinancesByRange(supabase: any, orderId: string, orderDate: str
   return null;
 }
 
+
+/**
+ * Page the Finances range once and harvest every order's label charge.
+ *
+ * Costs the same quota as resolving ONE order with tryFinancesByRange, and
+ * needs no `fulfillment_channel` -- which is the whole point. See the header of
+ * label-harvest.ts for why the per-order path could not see most FBM orders.
+ */
+async function sweepFinancesRange(
+  supabase: any,
+  accessToken: string,
+  after: Date,
+  before: Date,
+): Promise<{ labels: Map<string, HarvestedLabel>; pages: number; truncated: boolean; error?: string }> {
+  const labels = new Map<string, HarvestedLabel>();
+  let nextToken: string | null = null;
+  let pages = 0;
+
+  for (; pages < SWEEP_MAX_PAGES; pages++) {
+    const params = new URLSearchParams({
+      PostedAfter: after.toISOString(),
+      PostedBefore: before.toISOString(),
+      MaxResultsPerPage: "100",
+    });
+    if (nextToken) params.set("NextToken", nextToken);
+    const url = `https://sellingpartnerapi-na.amazon.com/finances/v0/financialEvents?${params.toString()}`;
+    await waitForApiToken(supabase, "finances_api");
+    const headers = await signSpApiRequest("GET", url, accessToken);
+    const res = await fetch(url, { headers: { ...headers, accept: "application/json" } });
+    const text = await res.text();
+    if (!res.ok) {
+      // Return what was harvested so far rather than discarding the whole
+      // sweep: a throttle on page 40 should not cost the first 39 pages.
+      return { labels, pages: pages + 1, truncated: true, error: `${res.status}: ${text.slice(0, 200)}` };
+    }
+    const data = JSON.parse(text);
+    const events = data?.payload?.FinancialEvents ?? {};
+    for (const [orderId, found] of harvestLabelCosts(events)) {
+      const prev = labels.get(orderId);
+      // A page boundary can split one order's shipments. Sum within a shape,
+      // and let the better-evidence shape win, exactly as the harvester does.
+      if (!prev) labels.set(orderId, found);
+      else if (prev.source === found.source) {
+        labels.set(orderId, { ...prev, amount: Math.round((prev.amount + found.amount) * 100) / 100 });
+      } else if (found.source === "service_fee") {
+        labels.set(orderId, found);
+      }
+    }
+    nextToken = data?.payload?.NextToken ?? null;
+    if (!nextToken) return { labels, pages: pages + 1, truncated: false };
+  }
+  return { labels, pages, truncated: true, error: `hit SWEEP_MAX_PAGES (${SWEEP_MAX_PAGES})` };
+}
+
+/**
+ * Write harvested label costs onto sales_orders.
+ *
+ * Three invariants the money depends on:
+ *
+ *  1. ONE row per order. get_monthly_fbm_label_cost SUMs ABS(shipping_label_fee)
+ *     across rows, and sales_orders holds one row per order+ASIN -- so writing a
+ *     per-ORDER label charge onto every row of a multi-item order multiplies it
+ *     by the item count. Target the lowest id deterministically, and clear any
+ *     sibling that a previous run left a fee on.
+ *  2. Manual entries are never overwritten. The seller's own figure outranks
+ *     anything inferred.
+ *  3. The column is USD. Convert, and on FX failure SKIP rather than write a
+ *     native-currency number into a dollar column.
+ */
+async function applySweptLabels(
+  supabase: any,
+  userId: string,
+  labels: Map<string, HarvestedLabel>,
+): Promise<{ written: number; unchanged: number; skipped_manual: number; cleared_siblings: number; fx_failed: number; no_row: number }> {
+  const stat = { written: 0, unchanged: 0, skipped_manual: 0, cleared_siblings: 0, fx_failed: 0, no_row: 0 };
+  const ids = [...labels.keys()];
+
+  for (let i = 0; i < ids.length; i += SWEEP_ID_BATCH) {
+    const batch = ids.slice(i, i + SWEEP_ID_BATCH);
+    const { data: rows, error } = await supabase
+      .from("sales_orders")
+      .select("id, order_id, marketplace, fulfillment_channel, shipping_label_fee, shipping_label_fee_source, shipping_label_fee_poll_attempts")
+      .eq("user_id", userId)
+      .in("order_id", batch)
+      .order("id", { ascending: true });
+    if (error) throw error;
+
+    const byOrder = new Map<string, any[]>();
+    for (const r of rows ?? []) {
+      // A '%-REFUND' row is a refund mirror, excluded by the RPC that reads
+      // this column. Writing a cost there would be invisible and misleading.
+      if (String(r.order_id).endsWith("-REFUND")) continue;
+      const list = byOrder.get(r.order_id) ?? [];
+      list.push(r);
+      byOrder.set(r.order_id, list);
+    }
+
+    for (const orderId of batch) {
+      const found = labels.get(orderId)!;
+      const siblings = byOrder.get(orderId);
+      if (!siblings || siblings.length === 0) { stat.no_row++; continue; }
+
+      const target = siblings[0];
+      if (String(target.shipping_label_fee_source || "") === "manual") { stat.skipped_manual++; continue; }
+
+      const currency = String(found.currency || "USD").toUpperCase();
+      let usd = found.amount;
+      if (currency !== "USD") {
+        try {
+          const { converted, fxRate } = await convertCurrency(found.amount, currency, "USD", supabase);
+          // fxRate === 1 on a non-USD pair means no rate was found, not parity.
+          // Same convention as the per-order path above: skip, never write
+          // native currency into a USD column.
+          if (!Number.isFinite(converted) || converted <= 0 || fxRate === 1) {
+            throw new Error("rate unavailable or degenerate");
+          }
+          usd = Math.round(Number(converted) * 100) / 100;
+        } catch (err) {
+          console.warn(`[sweep] SKIP ${orderId}: FX ${currency}->USD unavailable (${(err as Error).message}); leaving row pollable`);
+          stat.fx_failed++;
+          continue;
+        }
+      }
+
+      // Clear any sibling a previous run put a fee on, or the order is billed
+      // twice the moment this one is written.
+      for (const sib of siblings.slice(1)) {
+        if (Number(sib.shipping_label_fee ?? 0) !== 0 && String(sib.shipping_label_fee_source || "") !== "manual") {
+          await supabase.from("sales_orders")
+            .update({ shipping_label_fee: 0, shipping_label_fee_source: null })
+            .eq("id", sib.id);
+          stat.cleared_siblings++;
+        }
+      }
+
+      if (Math.abs(Number(target.shipping_label_fee ?? 0) - usd) < 0.005) { stat.unchanged++; continue; }
+
+      const patch: Record<string, unknown> = {
+        shipping_label_fee: usd,
+        shipping_label_fee_source: "amazon_finances",
+        shipping_label_fee_synced_at: new Date().toISOString(),
+        shipping_label_fee_last_polled_at: new Date().toISOString(),
+        shipping_label_fee_poll_attempts: (target.shipping_label_fee_poll_attempts ?? 0) + 1,
+      };
+      // A confirmed label charge is proof Amazon did not fulfil this order, so
+      // heal the NULL that hid it from the per-order poller in the first place.
+      // Only NULL -- never contradict a channel Amazon itself reported.
+      if (!target.fulfillment_channel) patch.fulfillment_channel = "MFN";
+
+      const { error: uErr } = await supabase.from("sales_orders").update(patch).eq("id", target.id);
+      if (uErr) throw uErr;
+      stat.written++;
+    }
+  }
+  return stat;
+}
+
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
@@ -299,6 +466,109 @@ serve(async (req) => {
     );
     const sinceDate = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     const cooldownTs = new Date(Date.now() - POLL_COOLDOWN_MIN * 60 * 1000).toISOString();
+
+    // SP-API token helpers. Hoisted above the sweep branch because a sweep
+    // authenticates per USER, not per candidate row.
+    const tokenCache = new Map<string, string | null>();
+    const refreshCache = new Map<string, string | null>();
+    const getRefreshForUser = async (userId: string, marketplace: string): Promise<string | null> => {
+      const key = `${userId}:${marketplace}`;
+      if (refreshCache.has(key)) return refreshCache.get(key)!;
+      const mkt = MARKETPLACE_IDS[String(marketplace || "US").toUpperCase()] || MARKETPLACE_IDS.US;
+      const { data: rows } = await supabase
+        .from("seller_authorizations")
+        .select("refresh_token, marketplace_id, is_active")
+        .eq("user_id", userId)
+        .eq("is_active", true);
+      const row = (rows ?? []).find((r: any) => r.marketplace_id === mkt) || (rows ?? [])[0];
+      const rt = row?.refresh_token || Deno.env.get("SPAPI_REFRESH_TOKEN") || null;
+      refreshCache.set(key, rt);
+      return rt;
+    };
+    const getAccess = async (refreshToken: string): Promise<string | null> => {
+      if (tokenCache.has(refreshToken)) return tokenCache.get(refreshToken)!;
+      try {
+        const t = await getAccessToken(refreshToken);
+        tokenCache.set(refreshToken, t);
+        return t;
+      } catch (err) {
+        console.error(`[poll] LWA failed: ${(err as Error).message}`);
+        tokenCache.set(refreshToken, null);
+        return null;
+      }
+    };
+
+    // ── SWEEP MODE ────────────────────────────────────────────────────────
+    //
+    // The per-order path below can only ever see orders whose
+    // fulfillment_channel already says 'MFN'. Most orders Amazon bills a
+    // shipping label on do not -- theirs is NULL -- so they were unreachable,
+    // and the app recorded about half the label cost Amazon charged. A sweep
+    // asks Amazon what it billed in a window and writes all of it, so the
+    // channel never gates capture. See label-harvest.ts for the full history.
+    //
+    // Deliberately NOT done here: the FBA/FBM fee correction the per-order
+    // path applies. That is a second SP-API call per order and a separate
+    // defect; keeping the sweep to one concern keeps its quota predictable.
+    if (body?.mode === "sweep") {
+      const sweepDays = Math.min(Math.max(Number(body?.sweepDays) || SWEEP_DEFAULT_DAYS, 1), SWEEP_MAX_DAYS);
+      // Amazon rejects a PostedBefore in the future or too close to now.
+      const latestAllowed = new Date(Date.now() - 2 * 60 * 1000);
+      const before = body?.before ? new Date(`${String(body.before)}T00:00:00.000Z`) : latestAllowed;
+      if (Number.isNaN(before.getTime())) throw new Error("bad `before` date");
+      if (before > latestAllowed) before.setTime(latestAllowed.getTime());
+      const after = body?.after
+        ? new Date(`${String(body.after)}T00:00:00.000Z`)
+        : new Date(before.getTime() - sweepDays * 24 * 60 * 60 * 1000);
+      if (Number.isNaN(after.getTime()) || after >= before) throw new Error("bad `after` date");
+      // A window wider than the clamp is how a sweep turns into an unbounded
+      // quota spend; chunk a backfill by passing after/before per chunk.
+      const spanDays = (before.getTime() - after.getTime()) / 86400000;
+      if (spanDays > SWEEP_MAX_DAYS) {
+        throw new Error(`window of ${Math.round(spanDays)} days exceeds SWEEP_MAX_DAYS (${SWEEP_MAX_DAYS}); chunk it`);
+      }
+
+      const onlyUser = typeof body?.user_id === "string" ? body.user_id.trim() : "";
+      const { data: auths, error: aErr } = await supabase
+        .from("seller_authorizations")
+        .select("user_id, refresh_token, is_active")
+        .eq("is_active", true);
+      if (aErr) throw aErr;
+      const userIds = [...new Set((auths ?? [])
+        .map((a: any) => String(a.user_id))
+        .filter((u: string) => !onlyUser || u === onlyUser))];
+
+      const perUser: Record<string, unknown> = {};
+      for (const userId of userIds) {
+        const rt = await getRefreshForUser(userId, "US");
+        if (!rt) { perUser[userId] = { error: "no refresh token" }; continue; }
+        const access = await getAccess(rt);
+        if (!access) { perUser[userId] = { error: "token refresh failed" }; continue; }
+        const swept = await sweepFinancesRange(supabase, access, after, before);
+        const applied = await applySweptLabels(supabase, userId, swept.labels);
+        perUser[userId] = {
+          orders_with_label: swept.labels.size,
+          pages: swept.pages,
+          truncated: swept.truncated,
+          ...(swept.error ? { sweep_error: swept.error } : {}),
+          ...applied,
+        };
+        console.log(`[sweep] ${userId} ${after.toISOString().slice(0, 10)}..${before.toISOString().slice(0, 10)}`, JSON.stringify(perUser[userId]));
+      }
+
+      const summary = {
+        mode: "sweep",
+        after: after.toISOString(),
+        before: before.toISOString(),
+        users: userIds.length,
+        results: perUser,
+        ms: Date.now() - startedAt,
+      };
+      console.log(`[poll-fbm-label-costs] sweep done`, JSON.stringify(summary));
+      return new Response(JSON.stringify({ success: true, ...summary }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
 
     // Fetch candidates. We OR last_polled IS NULL OR last_polled < cooldownTs.
     let candidateQuery = supabase
@@ -361,34 +631,7 @@ serve(async (req) => {
     }
 
     // Cache tokens per user/marketplace
-    const tokenCache = new Map<string, string | null>();
-    const refreshCache = new Map<string, string | null>();
-    const getRefreshForUser = async (userId: string, marketplace: string): Promise<string | null> => {
-      const key = `${userId}:${marketplace}`;
-      if (refreshCache.has(key)) return refreshCache.get(key)!;
-      const mkt = MARKETPLACE_IDS[String(marketplace || "US").toUpperCase()] || MARKETPLACE_IDS.US;
-      const { data: rows } = await supabase
-        .from("seller_authorizations")
-        .select("refresh_token, marketplace_id, is_active")
-        .eq("user_id", userId)
-        .eq("is_active", true);
-      const row = (rows ?? []).find((r: any) => r.marketplace_id === mkt) || (rows ?? [])[0];
-      const rt = row?.refresh_token || Deno.env.get("SPAPI_REFRESH_TOKEN") || null;
-      refreshCache.set(key, rt);
-      return rt;
-    };
-    const getAccess = async (refreshToken: string): Promise<string | null> => {
-      if (tokenCache.has(refreshToken)) return tokenCache.get(refreshToken)!;
-      try {
-        const t = await getAccessToken(refreshToken);
-        tokenCache.set(refreshToken, t);
-        return t;
-      } catch (err) {
-        console.error(`[poll] LWA failed: ${(err as Error).message}`);
-        tokenCache.set(refreshToken, null);
-        return null;
-      }
-    };
+
 
     for (const o of candidates ?? []) {
       processed++;

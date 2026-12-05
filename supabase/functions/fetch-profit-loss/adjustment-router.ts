@@ -31,14 +31,32 @@
 export function isFbmShippingLabelReason(s: string | undefined | null): boolean {
   if (!s) return false;
   const v = String(s).toLowerCase();
+  // ── WHY SEPARATORS ARE STRIPPED (2026-12-05) ──────────────────────────
+  //
+  // Amazon sends this reason as "ShippingServices", "Shipping Services" AND
+  // "SHIPPING_SERVICES". A bare substring test for 'shippingservice' matches
+  // only the first, and the single hand-patched 'buy shipping' case below is
+  // the fossil of someone hitting that and fixing one variant instead of the
+  // class. Consequence: the P&L's fbm_shipping_label_fee read zero in every
+  // month of 2026 while Amazon's own Unified Transaction report itemised the
+  // charges all year -- so the label cost reached the report only through the
+  // separate sales_orders RPC, and the financial-events path contributed
+  // nothing at all. The poller's own copy of this matcher DID normalise, which
+  // is why that path worked and this one did not.
+  //
+  // Normalise first, then test. Keep the raw-string tests too: 'safe-t'
+  // normalises to 'safet', so an exact-match rule written against the hyphen
+  // would start failing the moment it was folded in.
+  const n = v.replace(/[\s_-]+/g, '');
   return (
-    v.includes('shippingservice') ||
-    v.includes('shippinglabel') ||
-    v.includes('buyshipping') ||
-    v.includes('buy shipping') ||
+    n.includes('shippingservice') ||
+    n.includes('shippinglabel') ||
+    n.includes('buyshipping') ||
+    n.includes('postage') ||
     v === 'safe-t' ||
     v.includes('safe-t') ||
-    v.includes('postage')
+    n === 'safet' ||
+    n.includes('safet')
   );
 }
 

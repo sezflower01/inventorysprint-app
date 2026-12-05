@@ -1883,8 +1883,25 @@ async function processSingleMonth(
   }
 
   // Backfill sales_orders.shipping_label_fee for FBM Buy Shipping label costs
-  // discovered in this batch. Groups by amazon_order_id and updates matching
-  // orders so the label cost shows up next to each FBM line / refund row.
+  // discovered in this batch, grouped by amazon_order_id.
+  //
+  // ── WHY THIS WRITES ONE ROW AND NOT ALL OF THEM (2026-12-05) ──────────
+  //
+  // This used to `.eq('order_id', orderId)` with no further narrowing, which
+  // updates EVERY sales_orders row for that order -- one per ASIN on a
+  // multi-item order, plus the '%-REFUND' mirror. A shipping label is charged
+  // once per ORDER, and get_monthly_fbm_label_cost SUMs ABS(shipping_label_fee)
+  // across rows, so a three-item FBM order would have been billed three times.
+  //
+  // It never actually misfired, for a bad reason: isFbmShippingLabelReason
+  // tested 'shippingservice' as a bare substring and so missed Amazon's spaced
+  // and underscored spellings, leaving labelByOrder permanently empty and this
+  // whole block dead. Fixing that matcher makes this live, so the fan-out had
+  // to be closed in the same change or the fix would have introduced the
+  // double-count it was meant to remove.
+  //
+  // Target the lowest id deterministically, skip the seller's own manual
+  // figure, and clear any sibling an earlier run left a fee on.
   try {
     const labelByOrder = new Map<string, number>();
     for (const e of deduped) {
@@ -1893,20 +1910,55 @@ async function processSingleMonth(
       labelByOrder.set(e.amazon_order_id, (labelByOrder.get(e.amazon_order_id) || 0) + amt);
     }
     if (labelByOrder.size > 0) {
-      let labelUpdated = 0;
-      for (const [orderId, fee] of labelByOrder.entries()) {
-        const { error: updErr } = await supabase
+      const orderIds = [...labelByOrder.keys()];
+      let labelUpdated = 0, labelCleared = 0, labelSkippedManual = 0;
+      // Batched because PostgREST silently caps a long .in() list.
+      const ID_BATCH = 150;
+      for (let i = 0; i < orderIds.length; i += ID_BATCH) {
+        const batchIds = orderIds.slice(i, i + ID_BATCH);
+        const { data: rows, error: selErr } = await supabase
           .from('sales_orders')
-          .update({
-            shipping_label_fee: Number(fee.toFixed(2)),
-            shipping_label_fee_source: 'settlement',
-            shipping_label_fee_synced_at: new Date().toISOString(),
-          })
+          .select('id, order_id, shipping_label_fee, shipping_label_fee_source')
           .eq('user_id', userId)
-          .eq('order_id', orderId);
-        if (!updErr) labelUpdated++;
+          .in('order_id', batchIds)
+          .order('id', { ascending: true });
+        if (selErr) throw selErr;
+
+        const byOrder = new Map<string, any[]>();
+        for (const r of rows ?? []) {
+          if (String(r.order_id).endsWith('-REFUND')) continue;
+          const list = byOrder.get(r.order_id) ?? [];
+          list.push(r);
+          byOrder.set(r.order_id, list);
+        }
+
+        for (const orderId of batchIds) {
+          const siblings = byOrder.get(orderId);
+          if (!siblings || siblings.length === 0) continue;
+          const target = siblings[0];
+          if (String(target.shipping_label_fee_source || '') === 'manual') { labelSkippedManual++; continue; }
+
+          for (const sib of siblings.slice(1)) {
+            if (Number(sib.shipping_label_fee ?? 0) !== 0 && String(sib.shipping_label_fee_source || '') !== 'manual') {
+              await supabase.from('sales_orders')
+                .update({ shipping_label_fee: 0, shipping_label_fee_source: null })
+                .eq('id', sib.id);
+              labelCleared++;
+            }
+          }
+
+          const { error: updErr } = await supabase
+            .from('sales_orders')
+            .update({
+              shipping_label_fee: Number((labelByOrder.get(orderId) || 0).toFixed(2)),
+              shipping_label_fee_source: 'settlement',
+              shipping_label_fee_synced_at: new Date().toISOString(),
+            })
+            .eq('id', target.id);
+          if (!updErr) labelUpdated++;
+        }
       }
-      console.log(`[${month.label}] Backfilled shipping_label_fee on ${labelUpdated}/${labelByOrder.size} sales_orders rows`);
+      console.log(`[${month.label}] Backfilled shipping_label_fee: updated=${labelUpdated}/${labelByOrder.size} cleared_siblings=${labelCleared} skipped_manual=${labelSkippedManual}`);
     }
   } catch (e) {
     console.warn(`[${month.label}] shipping_label_fee backfill failed:`, (e as Error).message);
