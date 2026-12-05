@@ -1,0 +1,173 @@
+/**
+ * Regression tests for the bug that made the P&L's FBM shipping-label line
+ * read $0.00 for the whole of 2026 while Amazon billed the charges all year.
+ *
+ * Both readers of AdjustmentEventList were `for (const item of
+ * event.AdjustmentItemList || [])` and nothing else, so an event Amazon does
+ * not itemise produced no iteration, no row, and no counter -- the money
+ * vanished with no error anywhere.
+ *
+ * Measured against the live Finances API for a 5-day window: 85 adjustment
+ * events, AdjustmentAmount on all 85, AdjustmentItemList on only 18, and the
+ * cache held exactly those 18 rows. The 67 dropped events were 46
+ * PostageBilling_* and 21 Other.
+ *
+ * The TYPE STRINGS below are the ones Amazon actually sends. The AMOUNTS are
+ * synthetic -- this repository is public, so no real figure belongs in a
+ * fixture. No assertion depends on a real value.
+ *
+ * The invariant these tests exist to protect: the itemised and event-level
+ * branches are MUTUALLY EXCLUSIVE. Reading both and summing would double every
+ * itemised event, which is worse than the bug being fixed.
+ */
+import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
+import { adjustmentCharges, routeAdjustment } from "../../fetch-profit-loss/adjustment-router.ts";
+
+const money = (amount: number, code = "USD") => ({
+  CurrencyAmount: String(amount),
+  CurrencyCode: code,
+});
+
+// ── The shape that was dropped ────────────────────────────────────────────
+
+Deno.test("a non-itemised postage event yields one event-level charge", () => {
+  const charges = adjustmentCharges({
+    AdjustmentType: "PostageBilling_Postage",
+    PostedDate: "2026-08-20T04:11:02.000Z",
+    AdjustmentAmount: money(-7.77),
+  });
+  assertEquals(charges.length, 1);
+  assertEquals(charges[0].itemIndex, 0);
+  assertEquals(charges[0].item, null);
+  assertEquals(charges[0].rawAmount, -7.77);
+  assertEquals(charges[0].currency, "USD");
+});
+
+Deno.test("every PostageBilling component Amazon sends is picked up", () => {
+  // All six were present in the measured window; all six were being dropped.
+  const types = [
+    "PostageBilling_Postage",
+    "PostageBilling_DeliveryConfirmation",
+    "PostageBilling_TransactionFee",
+    "PostageBilling_OversizeSurcharge",
+    "PostageBilling_Insurance",
+    "PostageBilling_PostageAdjustment",
+  ];
+  for (const AdjustmentType of types) {
+    const charges = adjustmentCharges({ AdjustmentType, AdjustmentAmount: money(-1.11) });
+    assertEquals(charges.length, 1, AdjustmentType);
+    const route = routeAdjustment(AdjustmentType, charges[0].rawAmount);
+    assertEquals(route?.column, "fbm_shipping_label_fee", AdjustmentType);
+    assertEquals(route?.postage, true, AdjustmentType);
+    // A fee column stores magnitude, so Amazon's negative becomes positive.
+    assertEquals(route?.value, 1.11, AdjustmentType);
+  }
+});
+
+Deno.test("a non-itemised event of an unmapped type still produces a charge", () => {
+  // 21 of the 67 dropped events were type 'Other'. They are money too, and
+  // routeAdjustment sends them to the catch-all rather than discarding them.
+  const charges = adjustmentCharges({ AdjustmentType: "Other", AdjustmentAmount: money(-2.22) });
+  assertEquals(charges.length, 1);
+  const route = routeAdjustment("Other", charges[0].rawAmount);
+  assertEquals(route?.column, "reimbursements");
+  assertEquals(route?.viaCatchAll, true);
+  // The sign is the fact: a negative stays negative here.
+  assertEquals(route?.value, -2.22);
+});
+
+// ── The shape that already worked, which must not change ──────────────────
+
+Deno.test("an itemised event is still read item by item", () => {
+  const charges = adjustmentCharges({
+    AdjustmentType: "WAREHOUSE_LOST",
+    AdjustmentItemList: [
+      { SellerSKU: "SKU-A", Quantity: 1, TotalAmount: money(3.33) },
+      { SellerSKU: "SKU-B", Quantity: 2, TotalAmount: money(4.44) },
+    ],
+    // Deliberately present AND deliberately ignored: summing this with the
+    // items is the double-count this whole module guards against.
+    AdjustmentAmount: money(7.77),
+  });
+  assertEquals(charges.length, 2);
+  assertEquals(charges.map((c) => c.rawAmount), [3.33, 4.44]);
+  assertEquals(charges.map((c) => c.itemIndex), [1, 2]);
+  assertEquals((charges[0].item as Record<string, unknown>).SellerSKU, "SKU-A");
+});
+
+Deno.test("itemIndex never collides between the two shapes", () => {
+  // Callers append itemIndex to the synthetic order id, and the upsert key is
+  // (user_id, event_type, event_date, amazon_order_id, asin). An event-level
+  // row must therefore never share a suffix with an item row.
+  const eventLevel = adjustmentCharges({ AdjustmentAmount: money(-1.11) });
+  const itemised = adjustmentCharges({ AdjustmentItemList: [{ TotalAmount: money(-1.11) }] });
+  assertEquals(eventLevel[0].itemIndex, 0);
+  assertEquals(itemised[0].itemIndex, 1);
+});
+
+Deno.test("a zero-amount ITEM is still returned, so the router decides", () => {
+  // Pre-existing behaviour on the itemised path: routeAdjustment declines a
+  // zero. Filtering here instead would quietly change the branch this fix is
+  // meant to leave alone.
+  const charges = adjustmentCharges({ AdjustmentItemList: [{ TotalAmount: money(0) }] });
+  assertEquals(charges.length, 1);
+  assertEquals(routeAdjustment("Other", 0), null);
+});
+
+// ── Shapes that must produce no work ──────────────────────────────────────
+
+Deno.test("a zero-amount event-level charge produces nothing", () => {
+  assertEquals(adjustmentCharges({ AdjustmentType: "Other", AdjustmentAmount: money(0) }).length, 0);
+});
+
+Deno.test("an event with neither items nor an amount produces nothing", () => {
+  assertEquals(adjustmentCharges({ AdjustmentType: "Other" }).length, 0);
+  assertEquals(adjustmentCharges({}).length, 0);
+  assertEquals(adjustmentCharges(null).length, 0);
+  assertEquals(adjustmentCharges(undefined).length, 0);
+});
+
+Deno.test("an EMPTY item list falls through to the event amount", () => {
+  // `|| []` and `[]` are indistinguishable to the old loop, and Amazon has
+  // sent an empty list as well as an absent one.
+  const charges = adjustmentCharges({
+    AdjustmentType: "PostageBilling_Postage",
+    AdjustmentItemList: [],
+    AdjustmentAmount: money(-5.55),
+  });
+  assertEquals(charges.length, 1);
+  assertEquals(charges[0].itemIndex, 0);
+});
+
+Deno.test("a non-array item list does not throw", () => {
+  const charges = adjustmentCharges({ AdjustmentItemList: null, AdjustmentAmount: money(-1.11) });
+  assertEquals(charges.length, 1);
+  assertEquals(adjustmentCharges({ AdjustmentItemList: "nope" }).length, 0);
+});
+
+// ── Amazon's loose typing ─────────────────────────────────────────────────
+
+Deno.test("CurrencyAmount is accepted as a number as well as a string", () => {
+  // Amazon has sent this field both ways.
+  const asNumber = adjustmentCharges({ AdjustmentAmount: { CurrencyAmount: -9.99, CurrencyCode: "USD" } });
+  assertEquals(asNumber[0].rawAmount, -9.99);
+});
+
+Deno.test("a non-numeric amount becomes 0 rather than NaN", () => {
+  // NaN would survive into a numeric column as a failed insert, or worse,
+  // silently poison a monthly sum.
+  assertEquals(adjustmentCharges({ AdjustmentAmount: { CurrencyAmount: "abc" } }).length, 0);
+  const item = adjustmentCharges({ AdjustmentItemList: [{ TotalAmount: { CurrencyAmount: "abc" } }] });
+  assertEquals(item[0].rawAmount, 0);
+});
+
+Deno.test("a missing currency code defaults to USD, not undefined", () => {
+  const charges = adjustmentCharges({ AdjustmentAmount: { CurrencyAmount: "-1.11" } });
+  assertEquals(charges[0].currency, "USD");
+});
+
+Deno.test("a non-USD event-level charge keeps its currency for conversion", () => {
+  // The caller converts; this must not silently claim USD.
+  const charges = adjustmentCharges({ AdjustmentAmount: money(-1.11, "CAD") });
+  assertEquals(charges[0].currency, "CAD");
+});

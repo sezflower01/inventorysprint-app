@@ -36,7 +36,6 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { convertCurrency } from "../_shared/fx-utils.ts";
 import { waitForApiToken } from "../_shared/rate-limiter.ts";
-import { harvestLabelCosts, type HarvestedLabel } from "./label-harvest.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -50,14 +49,14 @@ const WINDOW_DAYS = 7;          // default; override per-call with windowDays
 const MAX_WINDOW_DAYS = 400;
 const INTER_ORDER_DELAY_MS = 900;
 
-// ---- Range-sweep mode ----
-// A sweep pages /finances/v0/financialEvents once and writes EVERY label
-// charge in the window, instead of re-paging the same window per order. Bounded
-// by pages rather than by orders, because one page can carry any number of them.
-const SWEEP_DEFAULT_DAYS = 45;
-const SWEEP_MAX_DAYS = 120;
-const SWEEP_MAX_PAGES = 150;
-const SWEEP_ID_BATCH = 150;   // PostgREST .in() list size -- see [[postgrest-caps-limit-silently]]
+// ---- Diagnose mode ----
+// Bounds for the read-only window describer below. These were the clamps of a
+// range sweep that lived here for one day (2026-12-05) and has been removed --
+// see the DIAGNOSE MODE comment for why it could never have worked. An
+// unbounded diagnose is still an unbounded quota spend, so the bounds stay.
+const DIAGNOSE_DEFAULT_DAYS = 5;
+const DIAGNOSE_MAX_DAYS = 120;
+const DIAGNOSE_MAX_PAGES = 150;
 
 const MARKETPLACE_IDS: Record<string, string> = {
   US: "ATVPDKIKX0DER",
@@ -291,23 +290,63 @@ async function tryFinancesByRange(supabase: any, orderId: string, orderDate: str
 
 
 /**
- * Page the Finances range once and harvest every order's label charge.
+ * Diagnose-only: what does Amazon actually send in this window?
  *
- * Costs the same quota as resolving ONE order with tryFinancesByRange, and
- * needs no `fulfillment_channel` -- which is the whole point. See the header of
- * label-harvest.ts for why the per-order path could not see most FBM orders.
+ * Returns a frequency table of every event list present and every
+ * FeeType / ChargeType / AdjustmentType string inside it. Deliberately returns
+ * NO amounts, NO order ids and NO customer fields -- only structural keys and
+ * Amazon's own type vocabulary -- so it is safe to read and safe to log.
+ *
+ * Added 2026-12-05 because the first live sweep paged cleanly and harvested
+ * nothing, which means the label charges are in a shape or a list the
+ * harvester does not read. Guessing which one has already been wrong twice in
+ * this area; this answers it from the payload instead.
  */
-async function sweepFinancesRange(
+function describeEventVocabulary(events: any, acc: Record<string, Record<string, number>>): void {
+  const bump = (bucket: string, key: string) => {
+    acc[bucket] = acc[bucket] || {};
+    acc[bucket][key] = (acc[bucket][key] || 0) + 1;
+  };
+  for (const [listName, list] of Object.entries(events ?? {})) {
+    if (!Array.isArray(list)) continue;
+    bump("_list_sizes", `${listName}=${list.length > 0 ? "nonempty" : "empty"}`);
+    if (list.length === 0) continue;
+    for (const ev of list) {
+      if (!ev || typeof ev !== "object") continue;
+      // Which keys does an event of this list carry? Names only.
+      for (const k of Object.keys(ev)) bump(`${listName}.keys`, k);
+      for (const f of ["FeeReason", "AdjustmentType", "TransactionType", "Reason", "Description"]) {
+        if (ev[f]) bump(`${listName}.${f}`, String(ev[f]).slice(0, 60));
+      }
+      // Any array of fee/charge-shaped children, at event OR item level.
+      const scan = (node: any, path: string, depth: number) => {
+        if (!node || typeof node !== "object" || depth > 3) return;
+        for (const [k, v] of Object.entries(node)) {
+          if (!Array.isArray(v)) continue;
+          for (const child of v) {
+            if (!child || typeof child !== "object") continue;
+            const t = (child as any).FeeType ?? (child as any).ChargeType ?? (child as any).Type;
+            if (t) bump(`${listName}>${path}${k}`, String(t).slice(0, 60));
+            else scan(child, `${path}${k}>`, depth + 1);
+          }
+        }
+      };
+      scan(ev, "", 0);
+    }
+  }
+}
+
+/** Pages a Finances window and describes only its SHAPE. Writes nothing. */
+async function diagnoseFinancesRange(
   supabase: any,
   accessToken: string,
   after: Date,
   before: Date,
-): Promise<{ labels: Map<string, HarvestedLabel>; pages: number; truncated: boolean; error?: string }> {
-  const labels = new Map<string, HarvestedLabel>();
+): Promise<Record<string, unknown>> {
+  const acc: Record<string, Record<string, number>> = {};
   let nextToken: string | null = null;
   let pages = 0;
-
-  for (; pages < SWEEP_MAX_PAGES; pages++) {
+  for (; pages < DIAGNOSE_MAX_PAGES; pages++) {
     const params = new URLSearchParams({
       PostedAfter: after.toISOString(),
       PostedBefore: before.toISOString(),
@@ -319,131 +358,13 @@ async function sweepFinancesRange(
     const headers = await signSpApiRequest("GET", url, accessToken);
     const res = await fetch(url, { headers: { ...headers, accept: "application/json" } });
     const text = await res.text();
-    if (!res.ok) {
-      // Return what was harvested so far rather than discarding the whole
-      // sweep: a throttle on page 40 should not cost the first 39 pages.
-      return { labels, pages: pages + 1, truncated: true, error: `${res.status}: ${text.slice(0, 200)}` };
-    }
+    if (!res.ok) return { diagnose: true, pages: pages + 1, error: `${res.status}: ${text.slice(0, 200)}`, vocabulary: acc };
     const data = JSON.parse(text);
-    const events = data?.payload?.FinancialEvents ?? {};
-    for (const [orderId, found] of harvestLabelCosts(events)) {
-      const prev = labels.get(orderId);
-      // A page boundary can split one order's shipments. Sum within a shape,
-      // and let the better-evidence shape win, exactly as the harvester does.
-      if (!prev) labels.set(orderId, found);
-      else if (prev.source === found.source) {
-        labels.set(orderId, { ...prev, amount: Math.round((prev.amount + found.amount) * 100) / 100 });
-      } else if (found.source === "service_fee") {
-        labels.set(orderId, found);
-      }
-    }
+    describeEventVocabulary(data?.payload?.FinancialEvents ?? {}, acc);
     nextToken = data?.payload?.NextToken ?? null;
-    if (!nextToken) return { labels, pages: pages + 1, truncated: false };
+    if (!nextToken) break;
   }
-  return { labels, pages, truncated: true, error: `hit SWEEP_MAX_PAGES (${SWEEP_MAX_PAGES})` };
-}
-
-/**
- * Write harvested label costs onto sales_orders.
- *
- * Three invariants the money depends on:
- *
- *  1. ONE row per order. get_monthly_fbm_label_cost SUMs ABS(shipping_label_fee)
- *     across rows, and sales_orders holds one row per order+ASIN -- so writing a
- *     per-ORDER label charge onto every row of a multi-item order multiplies it
- *     by the item count. Target the lowest id deterministically, and clear any
- *     sibling that a previous run left a fee on.
- *  2. Manual entries are never overwritten. The seller's own figure outranks
- *     anything inferred.
- *  3. The column is USD. Convert, and on FX failure SKIP rather than write a
- *     native-currency number into a dollar column.
- */
-async function applySweptLabels(
-  supabase: any,
-  userId: string,
-  labels: Map<string, HarvestedLabel>,
-): Promise<{ written: number; unchanged: number; skipped_manual: number; cleared_siblings: number; fx_failed: number; no_row: number }> {
-  const stat = { written: 0, unchanged: 0, skipped_manual: 0, cleared_siblings: 0, fx_failed: 0, no_row: 0 };
-  const ids = [...labels.keys()];
-
-  for (let i = 0; i < ids.length; i += SWEEP_ID_BATCH) {
-    const batch = ids.slice(i, i + SWEEP_ID_BATCH);
-    const { data: rows, error } = await supabase
-      .from("sales_orders")
-      .select("id, order_id, marketplace, fulfillment_channel, shipping_label_fee, shipping_label_fee_source, shipping_label_fee_poll_attempts")
-      .eq("user_id", userId)
-      .in("order_id", batch)
-      .order("id", { ascending: true });
-    if (error) throw error;
-
-    const byOrder = new Map<string, any[]>();
-    for (const r of rows ?? []) {
-      // A '%-REFUND' row is a refund mirror, excluded by the RPC that reads
-      // this column. Writing a cost there would be invisible and misleading.
-      if (String(r.order_id).endsWith("-REFUND")) continue;
-      const list = byOrder.get(r.order_id) ?? [];
-      list.push(r);
-      byOrder.set(r.order_id, list);
-    }
-
-    for (const orderId of batch) {
-      const found = labels.get(orderId)!;
-      const siblings = byOrder.get(orderId);
-      if (!siblings || siblings.length === 0) { stat.no_row++; continue; }
-
-      const target = siblings[0];
-      if (String(target.shipping_label_fee_source || "") === "manual") { stat.skipped_manual++; continue; }
-
-      const currency = String(found.currency || "USD").toUpperCase();
-      let usd = found.amount;
-      if (currency !== "USD") {
-        try {
-          const { converted, fxRate } = await convertCurrency(found.amount, currency, "USD", supabase);
-          // fxRate === 1 on a non-USD pair means no rate was found, not parity.
-          // Same convention as the per-order path above: skip, never write
-          // native currency into a USD column.
-          if (!Number.isFinite(converted) || converted <= 0 || fxRate === 1) {
-            throw new Error("rate unavailable or degenerate");
-          }
-          usd = Math.round(Number(converted) * 100) / 100;
-        } catch (err) {
-          console.warn(`[sweep] SKIP ${orderId}: FX ${currency}->USD unavailable (${(err as Error).message}); leaving row pollable`);
-          stat.fx_failed++;
-          continue;
-        }
-      }
-
-      // Clear any sibling a previous run put a fee on, or the order is billed
-      // twice the moment this one is written.
-      for (const sib of siblings.slice(1)) {
-        if (Number(sib.shipping_label_fee ?? 0) !== 0 && String(sib.shipping_label_fee_source || "") !== "manual") {
-          await supabase.from("sales_orders")
-            .update({ shipping_label_fee: 0, shipping_label_fee_source: null })
-            .eq("id", sib.id);
-          stat.cleared_siblings++;
-        }
-      }
-
-      if (Math.abs(Number(target.shipping_label_fee ?? 0) - usd) < 0.005) { stat.unchanged++; continue; }
-
-      const patch: Record<string, unknown> = {
-        shipping_label_fee: usd,
-        shipping_label_fee_source: "amazon_finances",
-        shipping_label_fee_synced_at: new Date().toISOString(),
-        shipping_label_fee_last_polled_at: new Date().toISOString(),
-        shipping_label_fee_poll_attempts: (target.shipping_label_fee_poll_attempts ?? 0) + 1,
-      };
-      // A confirmed label charge is proof Amazon did not fulfil this order, so
-      // heal the NULL that hid it from the per-order poller in the first place.
-      // Only NULL -- never contradict a channel Amazon itself reported.
-      if (!target.fulfillment_channel) patch.fulfillment_channel = "MFN";
-
-      const { error: uErr } = await supabase.from("sales_orders").update(patch).eq("id", target.id);
-      if (uErr) throw uErr;
-      stat.written++;
-    }
-  }
-  return stat;
+  return { diagnose: true, pages: pages + 1, vocabulary: acc };
 }
 
 serve(async (req) => {
@@ -498,20 +419,45 @@ serve(async (req) => {
       }
     };
 
-    // ── SWEEP MODE ────────────────────────────────────────────────────────
+    // ── DIAGNOSE MODE ─────────────────────────────────────────────────────
     //
-    // The per-order path below can only ever see orders whose
-    // fulfillment_channel already says 'MFN'. Most orders Amazon bills a
-    // shipping label on do not -- theirs is NULL -- so they were unreachable,
-    // and the app recorded about half the label cost Amazon charged. A sweep
-    // asks Amazon what it billed in a window and writes all of it, so the
-    // channel never gates capture. See label-harvest.ts for the full history.
+    // Pages a Finances window and reports only its SHAPE: which event lists
+    // Amazon populated, which keys each event carries, and Amazon's own type
+    // strings. No amounts, no order ids, no customer fields, and no writes.
     //
-    // Deliberately NOT done here: the FBA/FBM fee correction the per-order
-    // path applies. That is a second SP-API call per order and a separate
-    // defect; keeping the sweep to one concern keeps its quota predictable.
+    // ⚠️ WHY THERE IS NO SWEEP MODE HERE, AND WHY ONE MUST NOT BE ADDED.
+    //
+    // On 2026-12-05 this function briefly had one: page the range once, harvest
+    // every label charge, write them all to sales_orders, and so stop depending
+    // on fulfillment_channel -- which the per-order path below requires and
+    // which is NULL on 190 of 317 real FBM orders. It paged 8 pages cleanly and
+    // harvested ZERO. This mode is what explained it:
+    //
+    //   AdjustmentEventList events carry AdjustmentType, PostedDate,
+    //   AdjustmentAmount and sometimes AdjustmentItemList.
+    //   They carry NO AmazonOrderId -- 0 of 85 in the measured window.
+    //
+    // /finances/v0/financialEvents therefore CANNOT attribute a label to an
+    // order. The per-order path works only because attribution comes from the
+    // ENDPOINT: /finances/v0/orders/{id}/financialEvents scopes the whole reply
+    // to one order. No amount of parsing recovers an order id the payload does
+    // not contain, and guessing one writes money onto the wrong order.
+    //
+    // The label MONEY is now captured without needing an order at all, in
+    // fetch-profit-loss's adjustment ingestion (see adjustmentCharges() in
+    // fetch-profit-loss/adjustment-router.ts), which reads the event-level
+    // AdjustmentAmount that the sweep had no way to attribute.
     if (body?.mode === "sweep") {
-      const sweepDays = Math.min(Math.max(Number(body?.sweepDays) || SWEEP_DEFAULT_DAYS, 1), SWEEP_MAX_DAYS);
+      // Fail loudly rather than silently doing nothing: a saved curl or a cron
+      // left pointing here must not look like a successful no-op run.
+      return new Response(JSON.stringify({
+        success: false,
+        error: "sweep mode was removed on 2026-12-05: /finances/v0/financialEvents sends no AmazonOrderId on adjustment events, so a range sweep cannot attribute a label to an order. Label cost is captured by fetch-profit-loss instead. Use {\"mode\":\"diagnose\"} to inspect a window.",
+      }), { status: 410, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+
+    if (body?.mode === "diagnose") {
+      const spanRequested = Math.min(Math.max(Number(body?.days) || DIAGNOSE_DEFAULT_DAYS, 1), DIAGNOSE_MAX_DAYS);
       // Amazon rejects a PostedBefore in the future or too close to now.
       const latestAllowed = new Date(Date.now() - 2 * 60 * 1000);
       const before = body?.before ? new Date(`${String(body.before)}T00:00:00.000Z`) : latestAllowed;
@@ -519,13 +465,11 @@ serve(async (req) => {
       if (before > latestAllowed) before.setTime(latestAllowed.getTime());
       const after = body?.after
         ? new Date(`${String(body.after)}T00:00:00.000Z`)
-        : new Date(before.getTime() - sweepDays * 24 * 60 * 60 * 1000);
+        : new Date(before.getTime() - spanRequested * 24 * 60 * 60 * 1000);
       if (Number.isNaN(after.getTime()) || after >= before) throw new Error("bad `after` date");
-      // A window wider than the clamp is how a sweep turns into an unbounded
-      // quota spend; chunk a backfill by passing after/before per chunk.
       const spanDays = (before.getTime() - after.getTime()) / 86400000;
-      if (spanDays > SWEEP_MAX_DAYS) {
-        throw new Error(`window of ${Math.round(spanDays)} days exceeds SWEEP_MAX_DAYS (${SWEEP_MAX_DAYS}); chunk it`);
+      if (spanDays > DIAGNOSE_MAX_DAYS) {
+        throw new Error(`window of ${Math.round(spanDays)} days exceeds DIAGNOSE_MAX_DAYS (${DIAGNOSE_MAX_DAYS}); chunk it`);
       }
 
       const onlyUser = typeof body?.user_id === "string" ? body.user_id.trim() : "";
@@ -544,27 +488,18 @@ serve(async (req) => {
         if (!rt) { perUser[userId] = { error: "no refresh token" }; continue; }
         const access = await getAccess(rt);
         if (!access) { perUser[userId] = { error: "token refresh failed" }; continue; }
-        const swept = await sweepFinancesRange(supabase, access, after, before);
-        const applied = await applySweptLabels(supabase, userId, swept.labels);
-        perUser[userId] = {
-          orders_with_label: swept.labels.size,
-          pages: swept.pages,
-          truncated: swept.truncated,
-          ...(swept.error ? { sweep_error: swept.error } : {}),
-          ...applied,
-        };
-        console.log(`[sweep] ${userId} ${after.toISOString().slice(0, 10)}..${before.toISOString().slice(0, 10)}`, JSON.stringify(perUser[userId]));
+        perUser[userId] = await diagnoseFinancesRange(supabase, access, after, before);
       }
 
       const summary = {
-        mode: "sweep",
+        mode: "diagnose",
         after: after.toISOString(),
         before: before.toISOString(),
         users: userIds.length,
         results: perUser,
         ms: Date.now() - startedAt,
       };
-      console.log(`[poll-fbm-label-costs] sweep done`, JSON.stringify(summary));
+      console.log(`[poll-fbm-label-costs] diagnose done`, JSON.stringify(summary));
       return new Response(JSON.stringify({ success: true, ...summary }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });

@@ -60,6 +60,103 @@ export function isFbmShippingLabelReason(s: string | undefined | null): boolean 
   );
 }
 
+/**
+ * One chargeable amount inside an AdjustmentEventList event.
+ *
+ * ── WHY THIS EXISTS (2026-12-05) ──────────────────────────────────────────
+ *
+ * Both readers of AdjustmentEventList -- the live sync in fetch-profit-loss
+ * and the one-month backfill in repull-month-adjustments -- were written as:
+ *
+ *     for (const item of event.AdjustmentItemList || []) { ... }
+ *
+ * and nothing else. An event Amazon does NOT itemise therefore produced no
+ * iteration, so no row, so routeAdjustment was never even consulted and the
+ * money vanished with no error and no counter.
+ *
+ * Measured against the live Finances API for 2026-08-19..24: Amazon returned
+ * 85 AdjustmentEventList events. AdjustmentType, PostedDate and
+ * AdjustmentAmount were present on all 85. AdjustmentItemList was present on
+ * only 18 -- and financial_events_cache held exactly 18 rows for that window.
+ * The 67 dropped events were 46 PostageBilling_* and 21 Other.
+ *
+ * Consequence: fbm_shipping_label_fee had 0 non-zero rows in the entire table,
+ * all time, because POSTAGE BILLING IS NEVER ITEMISED. The route.postage
+ * branch and its POSTAGE-* synthetic id had been written in anticipation and
+ * had never executed once -- `amazon_order_id LIKE 'POSTAGE-%'` returned 0
+ * rows ever, against 2,753 for 'ADJ-%'.
+ *
+ * ⚠️ THE TWO BRANCHES MUST STAY MUTUALLY EXCLUSIVE. For an itemised event the
+ * items are the money; for a non-itemised one the event-level AdjustmentAmount
+ * is. Reading both and summing would double every itemised event, which is a
+ * far worse bug than the one being fixed.
+ *
+ * ⚠️ DO NOT try to attribute a non-itemised event to an order. Amazon sends no
+ * AmazonOrderId on ANY of the 85 (verified, not assumed). A range sweep built
+ * on 2026-12-05 to do exactly that harvested zero and was removed. Per-order
+ * attribution comes from /finances/v0/orders/{id}/financialEvents, where the
+ * ENDPOINT supplies the order, not the payload.
+ */
+export interface AdjustmentCharge {
+  /** The AdjustmentItem this came from, or null for an event-level charge. */
+  item: Record<string, unknown> | null;
+  /**
+   * 1-based position in the item list; 0 for an event-level charge.
+   *
+   * Callers append this to the synthetic order id, so an event-level row ends
+   * '#0' and an itemised one starts at '#1' -- the two shapes can never
+   * collide on the (user_id, event_type, event_date, amazon_order_id, asin)
+   * upsert key.
+   */
+  itemIndex: number;
+  currency: string;
+  /** Amazon's own figure, in Amazon's currency and with Amazon's sign. */
+  rawAmount: number;
+}
+
+/**
+ * Every amount one adjustment event charges, from whichever shape carries it.
+ *
+ * Zero-amount ITEMS are returned unfiltered, exactly as before, because
+ * routeAdjustment already declines them -- changing that here would quietly
+ * alter the itemised path this fix is meant to leave alone. A zero-amount
+ * EVENT-level charge returns nothing at all, so an event carrying neither
+ * items nor money produces no work.
+ */
+export function adjustmentCharges(event: unknown): AdjustmentCharge[] {
+  const e = (event ?? {}) as Record<string, unknown>;
+  const num = (v: unknown): number => {
+    const n = Number.parseFloat(String(v ?? "0"));
+    return Number.isFinite(n) ? n : 0;
+  };
+
+  const rawList = e.AdjustmentItemList;
+  const list: unknown[] = Array.isArray(rawList) ? rawList : [];
+
+  if (list.length > 0) {
+    return list.map((item, i) => {
+      const it = (item ?? {}) as Record<string, unknown>;
+      const total = (it.TotalAmount ?? {}) as Record<string, unknown>;
+      return {
+        item: it,
+        itemIndex: i + 1,
+        currency: String(total.CurrencyCode || "USD"),
+        rawAmount: num(total.CurrencyAmount),
+      };
+    });
+  }
+
+  const total = (e.AdjustmentAmount ?? {}) as Record<string, unknown>;
+  const rawAmount = num(total.CurrencyAmount);
+  if (rawAmount === 0) return [];
+  return [{
+    item: null,
+    itemIndex: 0,
+    currency: String(total.CurrencyCode || "USD"),
+    rawAmount,
+  }];
+}
+
 /** Columns on financial_events_cache an adjustment can land in. */
 export type AdjustmentColumn =
   | "fbm_shipping_label_fee"

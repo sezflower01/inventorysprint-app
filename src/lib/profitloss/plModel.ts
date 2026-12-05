@@ -181,20 +181,43 @@ export const EXPENSE_ROWS: RowDef[] = [
   // Amazon-purchased shipping label billed back to the seller. Comes from both
   // FBM Buy Shipping AND FBA Remote Fulfillment (e.g. US FBA shipped to CA/MX).
   { label: "Shipping Chargebacks (FBM Buy Shipping / FBA Remote Fulfillment)", key: "shipping_chargeback", negative: true },
-  // NO ROW for fbm_shipping_label_fee, deliberately. 20260831140000 wired the
-  // column through both RPCs, and applying it reported 0.00 for the whole of
-  // 2026 -- financial_events_cache has never held a single non-zero value.
-  // Amazon does not deliver this seller's FBM label costs as financial events.
+  // NO ROW for fbm_shipping_label_fee -- and as of 2026-12-05 the reason has
+  // CHANGED. Read this before adding one.
   //
-  // The money is real and it is tracked: sales_orders.shipping_label_fee, filled
-  // by sync-fbm-label-cost / poll-fbm-label-costs, and rendered in Live Sales.
-  // It has simply never reached the P&L, which reads financial_events_cache for
-  // fees. InventoryLab reports the same money as "MFN Shipping Label Cost"
-  // ($1,148.26 for 2026), which is how the gap was found.
+  // ⚠️ ADDING A RowDef HERE NOW DOUBLE-COUNTS THE LABEL COST. MonthlyPLBreakdown
+  // already subtracts fbmLabelMonthly (from the get_monthly_fbm_label_cost RPC
+  // over sales_orders) from Net Profit and adds it to Total Expenses. A RowDef
+  // reading this column would charge the same labels a second time.
   //
-  // A RowDef here would render 0.00 in every month -- indistinguishable from a
-  // genuine zero, and a stronger false claim than showing nothing at all. The
-  // real fix reads sales_orders the way COGS already does, via its own RPC.
+  // The ORIGINAL reason was that the column was always zero: 20260831140000
+  // wired it through both RPCs, and applying it reported 0.00 for all of 2026
+  // because financial_events_cache had never held a single non-zero value. That
+  // was blamed on Amazon not delivering the charges as financial events. Wrong.
+  // Amazon delivers them as AdjustmentEventList / PostageBilling_*, and the
+  // ingestion dropped every one of them: it read only event.AdjustmentItemList,
+  // and postage events are NEVER itemised (18 of 85 events carried an item list
+  // in a measured 5-day window; the cache held exactly those 18 rows). Fixed in
+  // adjustmentCharges(), so THIS COLUMN NOW CARRIES REAL MONEY for any month
+  // synced after 2026-12-05.
+  //
+  // Which means the P&L now has two sources for one cost, and they are not
+  // equivalent:
+  //
+  //   sales_orders.shipping_label_fee  -- per ORDER, so it also drives Live
+  //     Sales and per-ASIN ROI, but only ~40% complete: it is filled by a
+  //     poller that can only see orders whose fulfillment_channel says 'MFN',
+  //     and 190 of 317 real FBM orders have it NULL.
+  //   financial_events_cache.fbm_shipping_label_fee -- COMPLETE (it is simply
+  //     what Amazon billed in the window) but NOT attributable to an order:
+  //     Amazon sends no AmazonOrderId on any postage event.
+  //
+  // So the end state is to read THIS column for the P&L and keep sales_orders
+  // for per-order display. That switch is deliberately NOT made in the same
+  // change as the ingestion fix: until the affected months are re-pulled this
+  // column is empty for history, and switching first would make every past
+  // month under-report instead of over-report. Re-pull, verify the months
+  // against Amazon's own Unified Transaction report, THEN switch the source and
+  // delete the fbmLabelMonthly subtraction -- not before, and never both.
   // ── Reclassified from Income (customer refunds and promotions) ────────
   { label: "Refunds", key: "refunds", negative: true },
   { label: "Shipping Credit Refunds", key: "shipping_credit_refunds", negative: true },

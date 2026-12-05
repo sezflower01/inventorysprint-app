@@ -25,7 +25,7 @@
 // written and drift after, producing backfilled months that cannot be compared
 // with synced ones.
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.4';
-import { routeAdjustment } from '../fetch-profit-loss/adjustment-router.ts';
+import { routeAdjustment, adjustmentCharges } from '../fetch-profit-loss/adjustment-router.ts';
 import { adjustmentProvenance } from '../fetch-profit-loss/adjustment-provenance.ts';
 
 const corsHeaders = {
@@ -220,8 +220,12 @@ Deno.serve(async (req) => {
       }
       const json = await res.json();
       const ev = json.payload?.FinancialEvents;
+      // adjustmentCharges() rather than AdjustmentItemList directly: a
+      // non-itemised event (all postage billing, and some 'Other') carries its
+      // money on the EVENT, and reading only the item list dropped every one of
+      // them -- here and in the sync alike. See adjustment-router.ts.
       for (const event of ev?.AdjustmentEventList || []) {
-        for (const item of event.AdjustmentItemList || []) items.push({ event, item });
+        for (const charge of adjustmentCharges(event)) items.push({ event, charge });
       }
       nextToken = json.payload?.NextToken || null;
       pages++;
@@ -242,25 +246,38 @@ Deno.serve(async (req) => {
     // statement, so same-key items must be summed before they are sent.
     const byKey = new Map<string, any>();
     let apiSigned = 0, apiClawback = 0, routedNull = 0, skippedLiquidation = 0, catchAllCount = 0;
+    // Charges that came from an event-level AdjustmentAmount because Amazon sent
+    // no AdjustmentItemList. These were dropped entirely before 2026-12-05, so
+    // on a dry run this is exactly the money the old code was losing -- read it
+    // before deciding to apply a month.
+    let eventLevel = 0, eventLevelPostage = 0, eventLevelSigned = 0;
     const catchAllTypes: Record<string, number> = {};
     let evtIdx = 0;
     let lastEvent: any = null;
     let itemIdx = 0;
 
-    for (const { event, item } of items) {
-      if (event !== lastEvent) { evtIdx++; itemIdx = 0; lastEvent = event; }
-      itemIdx++;
+    for (const { event, charge } of items) {
+      if (event !== lastEvent) { evtIdx++; lastEvent = event; }
+      // charge.itemIndex is the authority: 1-based within an itemised event, 0
+      // for an event-level charge. Keeping the suffix in one place is what stops
+      // the two shapes colliding on the upsert key, and it must agree with the
+      // sync's ids exactly or a backfilled month cannot be compared with a
+      // synced one -- the whole reason this function shares the router.
+      itemIdx = charge.itemIndex;
+      const item = charge.item;
 
       const eventDate = (event.PostedDate || '').split('T')[0]
         || monthStart.toISOString().split('T')[0];
-      const amount = toUsd(
-        parseFloat(item.TotalAmount?.CurrencyAmount ?? '0'),
-        item.TotalAmount?.CurrencyCode || 'USD',
-      );
+      const amount = toUsd(charge.rawAmount, charge.currency);
       apiSigned += amount;
 
       const route = routeAdjustment(event.AdjustmentType, amount);
       if (!route) { routedNull++; continue; }
+      if (charge.itemIndex === 0) {
+        eventLevel++;
+        eventLevelSigned += amount;
+        if (route.postage) eventLevelPostage++;
+      }
       // A LIQUIDATION-typed adjustment would be written as event_type
       // 'liquidation'. Out of scope: this function does not delete liquidation
       // rows, so writing them would make them accumulate on every re-run.
@@ -275,7 +292,7 @@ Deno.serve(async (req) => {
       }
       if (route.column === 'compensated_clawback') apiClawback += route.value;
 
-      const asin = item.ASIN || '';
+      const asin = (item?.ASIN as string | undefined) || '';
       const orderId = event.AmazonOrderId && event.AmazonOrderId.length > 0
         ? `${event.AmazonOrderId}#${itemIdx}`
         : (route.postage
@@ -306,6 +323,10 @@ Deno.serve(async (req) => {
       api_items_skipped_liquidation: skippedLiquidation,
       // The gate the apply decision actually turns on.
       api_items_via_catchall: catchAllCount,
+      // The previously-invisible half of AdjustmentEventList.
+      api_charges_event_level: eventLevel,
+      api_charges_event_level_postage: eventLevelPostage,
+      api_charges_event_level_signed_total: Math.round(eventLevelSigned * 100) / 100,
       api_catchall_types: catchAllTypes,
       api_signed_total: Math.round(apiSigned * 100) / 100,
       api_clawback_total: Math.round(apiClawback * 100) / 100,

@@ -635,7 +635,7 @@ async function aggregateFromCache(
 }
 
 import { adjustmentProvenance } from './adjustment-provenance.ts';
-import { routeAdjustment, isFbmShippingLabelReason } from './adjustment-router.ts';
+import { routeAdjustment, isFbmShippingLabelReason, adjustmentCharges } from './adjustment-router.ts';
 
 interface CacheEntry {
   user_id: string;
@@ -1403,6 +1403,12 @@ async function fetchMonthEvents(
   // OJ-BZSH-BBVU at 16:54:26, COMPENSATED_CLAWBACK. Right amount, wrong
   // everything else -- invisible until the provenance columns made it legible.
   let _adjEvtIdx = 0;
+  // Rows that came from an event-level AdjustmentAmount because Amazon sent no
+  // AdjustmentItemList. Before 2026-12-05 every one of these was silently
+  // dropped, so a non-zero count here is the fix doing its job -- and a sudden
+  // zero on a month that used to report some is a regression, not a quiet month.
+  let _adjEventLevel = 0;
+  let _adjEventLevelPostage = 0;
   const monthFallbackDate = startDate.toISOString().split('T')[0];
   const maxConsecutiveRateLimits = 10;
   const maxPages = 500; // Safety limit per month
@@ -1520,14 +1526,31 @@ async function fetchMonthEvents(
       item: any,
     ): CacheEntry => Object.assign(entry, adjustmentProvenance(event, item));
 
+    /**
+     * ⚠️ READ adjustmentCharges() IN adjustment-router.ts BEFORE CHANGING THIS.
+     *
+     * This loop used to be `for (const item of event.AdjustmentItemList || [])`
+     * and nothing else, which dropped every adjustment Amazon does not
+     * itemise -- all 46 PostageBilling_* events in a measured 5-day window,
+     * plus 21 'Other'. That is why fbm_shipping_label_fee held 0 non-zero rows
+     * in the whole table while Amazon's Unified Transaction report itemised
+     * the charges every month of 2026.
+     *
+     * adjustmentCharges() is the one place that decides which shape carries
+     * the money, so the backfill in repull-month-adjustments cannot read it
+     * differently from this sync -- which is the same reason routeAdjustment
+     * is shared.
+     *
+     * Renumbering the synthetic ids across runs is safe HERE specifically
+     * because this sync DELETEs the month's 'adjustment' rows before writing
+     * them (see delete_stale below), so nothing accumulates. Do not copy the
+     * id scheme into a writer that does not delete first.
+     */
     for (const event of events?.AdjustmentEventList || []) {
       _adjEvtIdx++;
       const eventDate = event.PostedDate?.split('T')[0] || new Date().toISOString().split('T')[0];
-      let _itemIdx = 0;
-      for (const item of event.AdjustmentItemList || []) {
-        _itemIdx++;
-        const currency = item.TotalAmount?.CurrencyCode || 'USD';
-        const amount = convertToUSD(parseFloat(item.TotalAmount?.CurrencyAmount || 0), currency);
+      for (const charge of adjustmentCharges(event)) {
+        const amount = convertToUSD(charge.rawAmount, charge.currency);
 
         // ONE router, shared with repull-month-adjustments so the backfill
         // cannot classify differently from this sync. The whole if/else chain
@@ -1536,16 +1559,20 @@ async function fetchMonthEvents(
         const route = routeAdjustment(event.AdjustmentType, amount);
         if (!route) continue; // zero-value adjustment: no row
 
-        const itemAsin = item.ASIN || '';
+        const itemAsin = (charge.item?.ASIN as string | undefined) || '';
         const adjOrderId = event.AmazonOrderId && event.AmazonOrderId.length > 0
-          ? `${event.AmazonOrderId}#${_itemIdx}`
+          ? `${event.AmazonOrderId}#${charge.itemIndex}`
           : (route.postage
-              ? `POSTAGE-${eventDate}-${_adjEvtIdx}#${_itemIdx}`
-              : `ADJ-${eventDate}-${_adjEvtIdx}#${_itemIdx}`);
+              ? `POSTAGE-${eventDate}-${_adjEvtIdx}#${charge.itemIndex}`
+              : `ADJ-${eventDate}-${_adjEvtIdx}#${charge.itemIndex}`);
 
         const entry = createCacheEntry(userId, route.eventType, eventDate, adjOrderId, itemAsin);
         (entry as unknown as Record<string, number>)[route.column] += route.value;
-        entries.push(stampAdjustmentProvenance(entry, event, item));
+        entries.push(stampAdjustmentProvenance(entry, event, charge.item));
+        if (charge.itemIndex === 0) {
+          _adjEventLevel++;
+          if (route.postage) _adjEventLevelPostage++;
+        }
       }
     }
     // RemovalShipmentEventList: contains BOTH true removals AND liquidation proceeds.
@@ -1664,6 +1691,12 @@ async function fetchMonthEvents(
     console.log(`[${monthLabel}] [GROUP_DIAG] FALLBACK SUMMARY: groups_queried=${groupIds.length} groups_with_fees=${groupsWithFees} service_fee_rows_inserted=${fallbackServiceFees}`);
   }
 
+  // Make the previously-invisible half of AdjustmentEventList countable. Before
+  // 2026-12-05 these rows did not exist at all, so nothing in any log hinted
+  // that money was being dropped -- which is how it survived the life of the
+  // table. A non-zero count is the fix working; a month that used to report
+  // some and now reports zero is a regression, not a quiet month.
+  console.log(`[${monthLabel}] Adjustments: event_level_rows=${_adjEventLevel} of_which_postage=${_adjEventLevelPostage}`);
   console.log(`[${monthLabel}] Complete: ${entries.length} entries, ${pageCount} pages`);
   return entries;
 }
@@ -1906,7 +1939,14 @@ async function processSingleMonth(
     const labelByOrder = new Map<string, number>();
     for (const e of deduped) {
       const amt = Number(e.fbm_shipping_label_fee || 0);
-      if (!amt || !e.amazon_order_id || e.amazon_order_id.startsWith('SVC-')) continue;
+      // A synthetic id is by construction not an order. 'POSTAGE-' and 'ADJ-'
+      // are minted for adjustment events that carry NO AmazonOrderId at all
+      // (Amazon sends none on any PostageBilling_* event -- verified over 85
+      // events on 2026-12-05), so looking one up in sales_orders can only ever
+      // miss. Skipping them keeps that money out of this per-order writer
+      // entirely; it is accounted for in financial_events_cache instead.
+      if (!amt || !e.amazon_order_id) continue;
+      if (/^(SVC|POSTAGE|ADJ)-/.test(e.amazon_order_id)) continue;
       labelByOrder.set(e.amazon_order_id, (labelByOrder.get(e.amazon_order_id) || 0) + amt);
     }
     if (labelByOrder.size > 0) {
