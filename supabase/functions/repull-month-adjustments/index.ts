@@ -430,10 +430,25 @@ Deno.serve(async (req) => {
 
     const { data: applied, error: applyErr } = await supa.rpc('repull_month_adjustments_apply', {
       p_user: userId, p_month: month, p_rows: rows,
-      // The SQL function re-checks the same guard, so the allowance has to
-      // reach it too or it refuses after this one has passed. Derived from
-      // allowedShrink, never from the caller's raw expect_removed.
+      // ⚠️ BOTH OF THESE ARE REQUIRED, FOR TWO DIFFERENT GUARDS. Reducing
+      // only one leaves the other refusing.
+      //
+      // p_min_rows is a FLOOR driving the SQL function's GUARD 2
+      // (`v_incoming < p_min_rows`), which exists to make the check STRICTER.
+      // It has to come down to the number we actually expect to send, or
+      // GUARD 2 rejects the very shrink we declared.
+      //
+      // It does NOT, however, relax GUARD 1 (`v_incoming < v_existing`),
+      // which counts the stored rows itself and ignores p_min_rows entirely.
+      // Passing a reduced p_min_rows alone was tried on 2026-12-05 and the
+      // apply still raised 'REFUSING: 132 incoming < 142 stored' after this
+      // function's own guard had already passed -- the two parameters have
+      // opposite senses and must not be conflated.
       p_min_rows: storedCount - allowedShrink,
+      // GUARD 1's allowance. Needs migration 20261205210000; without that
+      // migration this argument does not exist and the call fails, which is
+      // the right failure -- better than silently writing unguarded.
+      p_allow_shrink: allowedShrink,
     });
     if (applyErr) {
       // Record the refusal too: an apply that declined is a result, and losing
