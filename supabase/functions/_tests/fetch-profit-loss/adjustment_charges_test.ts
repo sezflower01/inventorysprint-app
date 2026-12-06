@@ -261,3 +261,38 @@ Deno.test("an unknown type still reaches the catch-all", () => {
   assertEquals(route?.column, "reimbursements");
   assertEquals(route?.viaCatchAll, true);
 });
+
+// ---------------------------------------------------------------------------
+// FailedDisbursement. Added 2026-12-05 after applying September, where two of
+// them were booked as income through the catch-all. Unlike the reserve pair
+// these do NOT cancel, so they were invented earnings. A disbursement is a
+// transfer of money already earned and this sync books no transfers, so it
+// must not book their reversal. Amounts below are synthetic.
+// ---------------------------------------------------------------------------
+
+Deno.test("a failed disbursement produces NO row", () => {
+  assertEquals(routeAdjustment("FailedDisbursement", 50), null);
+});
+
+Deno.test("a failed disbursement is dropped on either sign", () => {
+  // Observed positive, but the sign carries no meaning for a balance move.
+  for (const amt of [50, -50]) {
+    assertEquals(routeAdjustment("FailedDisbursement", amt), null, String(amt));
+  }
+});
+
+Deno.test("failed disbursements do not rely on cancelling out", () => {
+  // The reserve pair netted to zero, which is why it looked harmless. These
+  // two are both positive and must BOTH vanish, or the month gains income.
+  const a = routeAdjustment("FailedDisbursement", 11.11);
+  const b = routeAdjustment("FailedDisbursement", 22.22);
+  assertEquals(a, null);
+  assertEquals(b, null);
+});
+
+Deno.test("a genuine reimbursement is NOT caught by the balance-move branch", () => {
+  // Guards the class from being widened onto real money. These two are
+  // mapped, income-bearing types and must keep their own columns.
+  assertEquals(routeAdjustment("REVERSAL_REIMBURSEMENT", 12.34)?.column, "reversal_reimbursement");
+  assertEquals(routeAdjustment("WAREHOUSE_LOST", 7.77)?.column, "warehouse_lost");
+});

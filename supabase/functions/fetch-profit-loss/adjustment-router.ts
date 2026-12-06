@@ -270,30 +270,62 @@ export function routeAdjustment(
     return { eventType: "adjustment", column: "compensated_clawback", value: amount, postage: false, viaCatchAll: false };
   }
 
-  // ── RESERVE MOVEMENTS ARE NOT P&L EVENTS (2026-12-05) ─────────────────
+  // ── BALANCE MOVEMENTS ARE NOT P&L EVENTS (2026-12-05) ─────────────────
   //
-  // ReserveCredit and ReserveDebit move money into and out of the balance
-  // Amazon holds back. Nothing is earned or spent, so neither belongs in any
-  // P&L column -- and Amazon agrees: there is NO reserve row of any kind in
-  // its Unified Transaction report for Mar-Nov 2026, while every other type
-  // this router handles is itemised there.
+  // THIS IS A CLASS, NOT A LIST OF ODDITIES. Some AdjustmentTypes move money
+  // between the seller's own balances -- held vs available, Amazon vs bank --
+  // without anything being earned or spent. They arrive in
+  // AdjustmentEventList alongside genuine reimbursements and fall through the
+  // catch-all into `reimbursements`, where they read as income.
+  //
+  // Three found so far, all in the same week, all by the catch-all counter:
+  //
+  //   ReserveCredit / ReserveDebit -- money into and out of the balance
+  //     Amazon holds back. Found in March, 5 rows each way, exactly equal and
+  //     opposite, so the month's TOTAL was right and only a split would have
+  //     exposed it.
+  //
+  //   FailedDisbursement -- a payout to the bank that bounced, so the money
+  //     returns to the Amazon balance. Found in September, 2 rows, and these
+  //     do NOT cancel: they were pure invented income. A disbursement is a
+  //     TRANSFER of already-earned money and this sync does not book transfers
+  //     at all, so it must not book their reversal either.
+  //
+  // ⚠️ WHEN A FOURTH TURNS UP, ADD IT HERE -- and expect it to look harmless
+  // first. The reserve pair netted to zero and the failed disbursements did
+  // not; the test for membership is "does this move money the seller already
+  // had", never "is the total small".
+  //
+  // Amazon agrees on all three: there is no reserve, disbursement or transfer
+  // row of any kind among the adjustment descriptions in its Unified
+  // Transaction report for Mar-Nov 2026, while every type this router genuinely
+  // maps IS itemised there. Transfers appear only under `type = Transfer`,
+  // which the P&L excludes by design.
+  //
+  // Both FailedDisbursement rows were Mexican-peso events, which is also why
+  // no US-only report could have caught them: every adjustment row is written
+  // with marketplace = 'UNKNOWN', so non-US money cannot be separated out.
   //
   // They reached `reimbursements` through the catch-all and were counted as
   // income. March 2026, measured: 5 ReserveDebit rows and 5 ReserveCredit
   // rows, equal and exactly opposite, a four-figure amount each way.
   //
   // ⚠️ THE NET WAS ZERO, SO THE MONTH'S FIGURE WAS RIGHT. That is exactly why
-  // this is worth removing rather than leaving: a cancelling four-figure pair
-  // is only harmless while nothing separates the halves. A pair straddling a
-  // month boundary, a one-sided date filter, or a re-pull of one month and not
-  // its neighbour turns it into four figures of phantom income or expense in a
-  // report that still looks internally consistent. The pair also made
-  // `api_items_via_catchall` read 12 for a month whose only genuinely
-  // unmapped type was two rows, which is how it hid.
+  // this is worth removing rather than leaving: a cancelling pair is only
+  // harmless while nothing separates the halves. A pair straddling a month
+  // boundary, a one-sided date filter, or a re-pull of one month and not its
+  // neighbour turns it into phantom income or expense in a report that still
+  // looks internally consistent. The pair also made `api_items_via_catchall`
+  // read 12 for a month whose only genuinely unmapped type was two rows,
+  // which is how it hid -- and is why FailedDisbursement was then visible.
   //
   // Dropped rows stay visible: the caller counts them as
   // api_items_routed_to_nothing.
-  if (t.includes("RESERVECREDIT") || t.includes("RESERVEDEBIT")) {
+  if (
+    t.includes("RESERVECREDIT") ||
+    t.includes("RESERVEDEBIT") ||
+    t.includes("FAILEDDISBURSEMENT")
+  ) {
     return null;
   }
 
