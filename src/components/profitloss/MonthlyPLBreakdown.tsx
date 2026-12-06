@@ -168,11 +168,6 @@ export default function MonthlyPLBreakdown({ year, refreshKey = 0, onCogsBaseTot
   // reached the on-screen Net Profit, while the Excel export did include them.
   // That was one of the three components of the $2,499.72 gap between them.
   const [writeoffMonthly, setWriteoffMonthly] = useState<number[]>(() => Array(12).fill(0));
-  // FBM Buy Shipping label cost. Comes from sales_orders, NOT
-  // financial_events_cache -- Amazon does not deliver it as a financial event,
-  // which is why it never appeared in the P&L despite being collected since
-  // 2026-06-01. See 20260831160000.
-  const [fbmLabelMonthly, setFbmLabelMonthly] = useState<number[]>(() => Array(12).fill(0));
   // Settlement freshness. Marketplace facilitator tax is sourced ONLY from
   // settlement_line_items, and Amazon drops settlement documents after 90 days
   // (RETENTION_DAYS in sync-settlement-reports). If the weekly sync stops, the
@@ -303,7 +298,7 @@ export default function MonthlyPLBreakdown({ year, refreshKey = 0, onCogsBaseTot
       const yearEndIso = `${year}-12-31`;
       const yearEndExclusiveIso = `${year + 1}-01-01`;
 
-      const [rpcRes, expRes, cogsRes, cogsAdjustmentsRes, dispoRes, writeoffRes, fbmLabelRes, facTaxRes, settleRes] = await Promise.all([
+      const [rpcRes, expRes, cogsRes, cogsAdjustmentsRes, dispoRes, writeoffRes, facTaxRes, settleRes] = await Promise.all([
         (supabase as any).rpc("get_monthly_pl_breakdown", { p_year: year, p_marketplace: mpParam }),
         user
           ? supabase
@@ -342,7 +337,6 @@ export default function MonthlyPLBreakdown({ year, refreshKey = 0, onCogsBaseTot
               .gte("writeoff_date", yearStartIso)
               .lte("writeoff_date", yearEndIso)
           : Promise.resolve({ data: [], error: null }),
-        (supabase as any).rpc("get_monthly_fbm_label_cost", { p_year: year, p_marketplace: mpParam }),
         (supabase as any).rpc("get_monthly_facilitator_tax", { p_year: year, p_marketplace: mpParam }),
         user
           ? supabase
@@ -385,18 +379,6 @@ export default function MonthlyPLBreakdown({ year, refreshKey = 0, onCogsBaseTot
       }
       setWriteoffMonthly(writeoffBuckets);
 
-      // Not fatal: a stale deployment without the RPC should still render the
-      // rest of the P&L rather than blanking the page over one row.
-      const fbmBuckets: number[] = Array(12).fill(0);
-      if ((fbmLabelRes as any)?.error) {
-        console.warn("[P&L] get_monthly_fbm_label_cost unavailable:", (fbmLabelRes as any).error?.message);
-      } else {
-        for (const r of ((fbmLabelRes as any)?.data || []) as Array<any>) {
-          const m = Number(r?.month_num);
-          if (m >= 1 && m <= 12) fbmBuckets[m - 1] = Number(r?.label_cost) || 0;
-        }
-      }
-      setFbmLabelMonthly(fbmBuckets);
 
       const filled: MonthRow[] = Array.from({ length: 12 }, (_, i) => {
         const found = (rpcRes.data as MonthRow[] | null)?.find((r) => r.month_num === i + 1);
@@ -1050,15 +1032,16 @@ export default function MonthlyPLBreakdown({ year, refreshKey = 0, onCogsBaseTot
     // In the Amazon-only view those last three terms are not RENDERED, so they
     // must not be subtracted either -- a total that disagrees with the visible
     // rows is worse than no total at all.
-    // fbmLabelMonthly is subtracted in BOTH views: it is money Amazon charged,
-    // so it belongs in "net from Amazon" just as much as in Net Profit.
+    // The FBM Buy Shipping label is NOT subtracted separately any more. It is a
+    // RowDef in EXPENSE_ROWS as of 2026-12-05, so it is already inside
+    // `expenses` -- subtracting it here as well would charge it twice.
     const net = income.map((v, i) =>
       amazonOnly
-        ? v + expenses[i] - (fbmLabelMonthly[i] || 0)
-        : v + expenses[i] - totalCogsMonthly[i] - opExpensesMonthTotals[i] - (inventoryLossMonthly[i] || 0) - (fbmLabelMonthly[i] || 0)
+        ? v + expenses[i]
+        : v + expenses[i] - totalCogsMonthly[i] - opExpensesMonthTotals[i] - (inventoryLossMonthly[i] || 0)
     );
     return { income, expenses, other, net };
-  }, [rows, signedRows, opExpensesMonthTotals, totalCogsMonthly, inventoryLossMonthly, effectiveIncomeRows, effectiveExpenseRows, amazonOnly, fbmLabelMonthly]);
+  }, [rows, signedRows, opExpensesMonthTotals, totalCogsMonthly, inventoryLossMonthly, effectiveIncomeRows, effectiveExpenseRows, amazonOnly]);
 
   const dispoGrandTotal = useMemo(() => dispoMonthly.reduce((a, b) => a + b, 0), [dispoMonthly]);
   const inventoryLossGrandTotal = useMemo(
@@ -1076,11 +1059,6 @@ export default function MonthlyPLBreakdown({ year, refreshKey = 0, onCogsBaseTot
       net: sum(monthTotals.net),
     };
   }, [monthTotals]);
-
-  const fbmLabelGrandTotal = useMemo(
-    () => fbmLabelMonthly.reduce((a, b) => a + b, 0),
-    [fbmLabelMonthly],
-  );
 
   // Amazon retains settlement documents for 90 days. Weekly syncing leaves
   // ~12 consecutive failures of headroom, so 30 days behind is a warning and
@@ -1385,34 +1363,6 @@ export default function MonthlyPLBreakdown({ year, refreshKey = 0, onCogsBaseTot
               {renderSection("Income", effectiveIncomeRows, monthTotals.income, grand.income)}
               {renderSection("Amazon Expenses", effectiveExpenseRows, monthTotals.expenses, grand.expenses)}
 
-              {/* FBM Shipping Labels — its own section because it is the one
-                  Amazon charge sourced from sales_orders rather than
-                  financial_events_cache, and folding it into the block above
-                  would imply it shares that provenance. Shown in the
-                  Amazon-only view too: Amazon charged it. */}
-              {fbmLabelGrandTotal > 0.005 && (
-                <>
-                  <tr className="bg-muted/60">
-                    <td className="px-3 py-2 font-bold text-foreground sticky left-0 bg-muted/60 z-10" colSpan={14}>
-                      FBM Shipping Labels
-                    </td>
-                  </tr>
-                  <tr className="hover:bg-muted/30 border-b border-border/40" title="Amazon Buy Shipping label cost on merchant-fulfilled orders. Source: sales_orders.shipping_label_fee, filled by poll-fbm-label-costs.">
-                    <td className="px-3 py-1.5 sticky left-0 bg-background hover:bg-muted/30 z-10 text-foreground">
-                      Buy Shipping Label Cost
-                    </td>
-                    <td className="px-3 py-1.5 text-right tabular-nums text-destructive">
-                      {fmt(-fbmLabelGrandTotal, fbmLabelGrandTotal > 0.005)}
-                    </td>
-                    {fbmLabelMonthly.map((v, i) => (
-                      <td key={i} className="px-3 py-1.5 text-right tabular-nums text-destructive">
-                        {fmt(-v, v > 0.005)}
-                      </td>
-                    ))}
-                  </tr>
-                </>
-              )}
-
               {/* COGS, Operating Expenses and Inventory Loss — the three sections that are
                   NOT sourced from Amazon. Every figure in them is hand-entered, so they are
                   hidden wholesale in the Amazon-only view rather than zeroed: a zero would
@@ -1698,21 +1648,17 @@ export default function MonthlyPLBreakdown({ year, refreshKey = 0, onCogsBaseTot
           <div className="flex flex-col items-end">
             <span className="text-[11px] uppercase tracking-wide text-muted-foreground font-medium">Total Expenses</span>
             {(() => {
-              // fbmLabelGrandTotal is in this sum because Net Profit already
-              // subtracts it (see monthTotals: `- (fbmLabelMonthly[i] || 0)`
-              // in BOTH branches) while `grand.expenses` does not -- that is
-              // `sum(effectiveExpenseRows)`, and the FBM label has no RowDef,
-              // because it comes from sales_orders rather than from the
-              // breakdown RPC. Leaving it out made this tile disagree with the
-              // Net Profit printed beside it by exactly the year's label
-              // spend -- confirmed against get_monthly_fbm_label_cost on
-              // 2026-12-04, where the shortfall matched that RPC's annual
-              // total to the cent.
-              //
-              // No double count is possible: a figure absent from
-              // effectiveExpenseRows cannot already be inside grand.expenses.
-              // If the FBM label ever gains a RowDef, REMOVE it from here.
-              const trueTotal = Math.abs(grand.expenses) + totalCogsGrandTotal + opExpensesGrandTotal + inventoryLossGrandTotal + fbmLabelGrandTotal;
+              // The FBM Buy Shipping label is deliberately ABSENT from this sum.
+              // It used to be added here because Net Profit subtracted it
+              // separately while `grand.expenses` did not -- it had no RowDef,
+              // coming from sales_orders rather than the breakdown RPC. As of
+              // 2026-12-05 it IS a RowDef in EXPENSE_ROWS, so it is already
+              // inside `grand.expenses`, and the old comment's instruction
+              // ("if the FBM label ever gains a RowDef, REMOVE it from here")
+              // has been carried out. Adding it back would make this tile
+              // disagree with the Net Profit printed beside it, in the other
+              // direction.
+              const trueTotal = Math.abs(grand.expenses) + totalCogsGrandTotal + opExpensesGrandTotal + inventoryLossGrandTotal;
               return (
                 <span className="text-2xl font-extrabold tabular-nums text-foreground">
                   {fmt(-trueTotal, true)}

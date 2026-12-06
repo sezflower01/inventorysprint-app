@@ -1063,7 +1063,13 @@ const MobileLiveSales = () => {
       for (const r of data as any[]) {
         for (const k of EXTRA_FEE_COLS) extraFees += Math.abs(Number(r[k] || 0));
         for (const k of CREDIT_COLS) credits += Number(r[k] || 0);
-        fbmLabelFees += Math.abs(Number(r.fbm_shipping_label_fee || 0));
+        // NOT Math.abs(), unlike EXTRA_FEE_COLS above. fbm_shipping_label_fee
+        // is SIGNED: positive where Amazon billed postage, negative where it
+        // credited some back (a voided or refunded label). abs() turned those
+        // credits into extra charges, overstating a period by twice the credit.
+        // Migration 20261205230000 removed the same abs() from both P&L RPCs;
+        // this was the third reader of the column and the last one holding it.
+        fbmLabelFees += Number(r.fbm_shipping_label_fee || 0);
         events++;
       }
       if (data.length < PAGE) break;

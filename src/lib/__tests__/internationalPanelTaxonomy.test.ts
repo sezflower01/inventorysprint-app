@@ -32,12 +32,21 @@ const keysOf = (rows: RowDef[]): string[] =>
 
 const sorted = (xs: readonly string[]) => [...new Set(xs)].sort();
 
-// fbm_shipping_label_fee is in neither list on purpose: plModel documents at
-// length that financial_events_cache has never held a non-zero value for it, so
-// a row would render 0.00 in every month and assert a false zero. If a RowDef
-// for it ever appears in plModel, this test will demand it here too -- which is
-// the correct outcome, since by then the data would be real.
-const EXPECTED_ABSENT = ["fbm_shipping_label_fee"];
+// EXPECTED_ABSENT is now EMPTY, and that is the correct end state.
+//
+// It used to hold fbm_shipping_label_fee, on the grounds that
+// financial_events_cache had never carried a non-zero value for it, so a row
+// would assert a false zero in every month. That stopped being true on
+// 2026-12-05: the ingestion bug that dropped every postage event was fixed,
+// the year was re-pulled and reconciled against Amazon's own report, and the
+// column became a real EXPENSE_ROWS line. The old comment predicted exactly
+// this -- "if a RowDef for it ever appears in plModel, this test will demand
+// it here too, which is the correct outcome" -- and that is what happened.
+//
+// Keep the array and the test below even while empty: the next column to be
+// deliberately excluded needs somewhere to be declared, and a deletion would
+// make the next exclusion silent.
+const EXPECTED_ABSENT: string[] = [];
 
 describe("international panel mirrors plModel's taxonomy", () => {
   it("income keys match INCOME_ROWS exactly", () => {

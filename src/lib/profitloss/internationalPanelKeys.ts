@@ -65,4 +65,12 @@ export const INCOME_DEDUCTION_KEYS = ["refunds", "shipping_credit_refunds", "gif
 // basis, so changing it here alone would make this panel disagree with the
 // report above it. Fixing it properly means choosing ONE basis for the whole
 // P&L, which is a decision about the accounts, not a bug fix.
-export const AMAZON_FEE_KEYS = ["referral_fees", "variable_closing_fees", "fixed_closing_fees", "fba_fees", "fba_customer_return_fees", "fba_inbound_fees", "fba_inbound_convenience_fee", "fba_storage_fees", "fba_removal_fees", "fba_disposal_fees", "fba_long_term_storage_fees", "digital_services_fee", "other_fees", "liquidations_brokerage_fee", "re_commerce_grading_charge", "hrr_non_apparel", "shipping_chargeback", "compensated_clawback"] as const;
+// fbm_shipping_label_fee joined this list on 2026-12-05, when it became a real
+// EXPENSE_ROWS line (see plModel). It is included for TAXONOMY parity -- the
+// internationalPanelTaxonomy test requires these lists to cover exactly the
+// same ground as plModel -- but it will contribute ~nothing per marketplace in
+// practice, because every adjustment row is currently written with
+// marketplace = 'UNKNOWN'. That is a separate, known defect; when it is fixed,
+// non-US postage will start appearing here automatically rather than needing
+// another hand edit, which is the point of keeping the lists in step.
+export const AMAZON_FEE_KEYS = ["referral_fees", "variable_closing_fees", "fixed_closing_fees", "fba_fees", "fba_customer_return_fees", "fba_inbound_fees", "fba_inbound_convenience_fee", "fba_storage_fees", "fba_removal_fees", "fba_disposal_fees", "fba_long_term_storage_fees", "digital_services_fee", "other_fees", "liquidations_brokerage_fee", "re_commerce_grading_charge", "hrr_non_apparel", "shipping_chargeback", "compensated_clawback", "fbm_shipping_label_fee"] as const;
