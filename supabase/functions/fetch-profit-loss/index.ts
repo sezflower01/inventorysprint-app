@@ -635,7 +635,7 @@ async function aggregateFromCache(
 }
 
 import { adjustmentProvenance } from './adjustment-provenance.ts';
-import { routeAdjustment, isFbmShippingLabelReason, adjustmentCharges } from './adjustment-router.ts';
+import { routeAdjustment, isFbmShippingLabelReason, adjustmentCharges, marketplaceForCurrency } from './adjustment-router.ts';
 
 interface CacheEntry {
   user_id: string;
@@ -1566,7 +1566,20 @@ async function fetchMonthEvents(
               ? `POSTAGE-${eventDate}-${_adjEvtIdx}#${charge.itemIndex}`
               : `ADJ-${eventDate}-${_adjEvtIdx}#${charge.itemIndex}`);
 
-        const entry = createCacheEntry(userId, route.eventType, eventDate, adjOrderId, itemAsin);
+        // Marketplace from the CURRENCY Amazon billed in -- see
+        // marketplaceForCurrency() in adjustment-router.ts for why that is the
+        // only signal available on an adjustment event, and why EUR stays
+        // unattributed. Applied ONLY when the event has no real AmazonOrderId,
+        // so attributeMarketplace()'s sales_orders lookup (Tier 1, authoritative)
+        // still wins if Amazon ever starts sending one -- stamping a value here
+        // would otherwise make that pass skip the row.
+        const hasRealOrderId = !!(event.AmazonOrderId && event.AmazonOrderId.length > 0);
+        const attr = hasRealOrderId ? null : marketplaceForCurrency(charge.currency);
+
+        const entry = createCacheEntry(
+          userId, route.eventType, eventDate, adjOrderId, itemAsin,
+          attr?.marketplace, attr?.marketplaceId,
+        );
         (entry as unknown as Record<string, number>)[route.column] += route.value;
         entries.push(stampAdjustmentProvenance(entry, event, charge.item));
         if (charge.itemIndex === 0) {

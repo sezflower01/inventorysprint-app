@@ -25,7 +25,7 @@
 // written and drift after, producing backfilled months that cannot be compared
 // with synced ones.
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.4';
-import { routeAdjustment, adjustmentCharges } from '../fetch-profit-loss/adjustment-router.ts';
+import { routeAdjustment, adjustmentCharges, marketplaceForCurrency } from '../fetch-profit-loss/adjustment-router.ts';
 import { adjustmentProvenance } from '../fetch-profit-loss/adjustment-provenance.ts';
 
 const corsHeaders = {
@@ -341,8 +341,20 @@ Deno.serve(async (req) => {
       const key = `${route.eventType}|${eventDate}|${orderId}|${asin}`;
       let row = byKey.get(key);
       if (!row) {
+        // Same currency rule as the live sync, from the same shared helper, so
+        // a re-pull cannot attribute a row differently from the sync that first
+        // wrote it. Unlike the sync this path has no sales_orders lookup to
+        // defer to -- it never had one, and measured over a full year zero
+        // adjustment rows carry a real order id, so there is nothing for it to
+        // resolve. Falls back to 'UNKNOWN' when the currency is ambiguous
+        // (EUR) or unrecognised; see marketplaceForCurrency().
+        const attr = event.AmazonOrderId && event.AmazonOrderId.length > 0
+          ? null
+          : marketplaceForCurrency(charge.currency);
         row = { event_type: route.eventType, event_date: eventDate,
-                amazon_order_id: orderId, asin, marketplace: 'UNKNOWN', marketplace_id: null };
+                amazon_order_id: orderId, asin,
+                marketplace: attr?.marketplace ?? 'UNKNOWN',
+                marketplace_id: attr?.marketplaceId ?? null };
         for (const c of MONEY_COLUMNS) row[c] = 0;
         Object.assign(row, adjustmentProvenance(event, item));
         byKey.set(key, row);

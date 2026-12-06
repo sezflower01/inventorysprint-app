@@ -350,3 +350,88 @@ export function routeAdjustment(
   }
   return null;
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MARKETPLACE FROM CURRENCY (2026-12-05)
+//
+// WHY THIS EXISTS AT ALL
+//   Every adjustment row was written with marketplace = 'UNKNOWN', so non-US
+//   money could not be separated from US money anywhere -- not in the P&L
+//   (which treats NULL/'US'/'UNKNOWN' as US, so foreign charges silently
+//   landed in the US report), and not in the international panel (which sums
+//   per marketplace and therefore saw nothing).
+//
+// WHY CURRENCY, AND NOT THE ORDER ID
+//   An AdjustmentEventList event exposes only AdjustmentType, PostedDate,
+//   AdjustmentAmount and AdjustmentItemList. There is NO AmazonOrderId on any
+//   of them -- the same fact that makes a range sweep useless for attributing
+//   postage to an order. Measured 2026-12-05 over a full re-pulled year: of
+//   1,991 adjustment rows, 389 carry a synthetic POSTAGE- id, 1,602 a
+//   synthetic ADJ- id, and **zero** carry a real order id. So
+//   attributeMarketplace()'s sales_orders lookup can never resolve one, and
+//   the currency on the charge is not merely the best signal available, it is
+//   the only one.
+//
+//   That is also what makes it safe for the live sync and the backfill to
+//   share this single rule: with no order id to disagree about, the two cannot
+//   classify a row differently. Callers still apply it only where the event
+//   has no real AmazonOrderId, so that if Amazon ever starts sending one, the
+//   authoritative order lookup keeps priority over this proxy.
+//
+// EVIDENCE THE MAPPING IS RIGHT, not assumed
+//   Non-USD rows betray themselves: a fixed FX rate leaves sub-cent precision
+//   that a real Amazon amount never has. All 22 detectable rows in 2026
+//   reverse-divide to a clean 2-decimal original under exactly one rate, and
+//   they are CAD, MXN and BRL -- precisely the account's three non-US
+//   marketplaces, and it trades in no euro marketplace at all.
+//
+//   No postage row is among them, which is why the label reconciliation was
+//   unaffected: Buy Shipping is billed in USD. That is independently confirmed
+//   by the reconciliation itself -- the stored label totals matched Amazon's
+//   US-ONLY report exactly in every month while every row was still tagged
+//   'UNKNOWN' and therefore counted as US, which could not happen if any
+//   foreign postage sat in the bucket.
+//
+//   22 is a FLOOR, not a count. A foreign amount that happens to convert
+//   cleanly (CAD 100.00 -> 73.00) is invisible to that test, which is the
+//   whole reason this belongs at ingestion rather than in a one-off repair
+//   query over stored values.
+//
+// ⚠️ EUR DELIBERATELY RETURNS null
+//   DE, FR, IT, ES and NL all bill in euro, so EUR identifies a currency and
+//   not a marketplace. Guessing 'DE' would be a fabricated attribution, and a
+//   wrong marketplace is worse than UNKNOWN: UNKNOWN is visibly unattributed,
+//   whereas 'DE' silently moves money into a report nobody is checking. Same
+//   reasoning for any currency not listed. See
+//   [[snapshot-currency-tag-means-marketplace]] for the inverse of this trap,
+//   where a currency tag was read as describing the amount when it described
+//   the market.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface MarketplaceAttribution {
+  marketplace: string;
+  marketplaceId: string;
+}
+
+/** Currencies that identify exactly ONE Amazon marketplace. */
+const CURRENCY_TO_MARKETPLACE: Record<string, MarketplaceAttribution> = {
+  USD: { marketplace: "US", marketplaceId: "ATVPDKIKX0DER" },
+  CAD: { marketplace: "CA", marketplaceId: "A2EUQ1WTGCTBG2" },
+  MXN: { marketplace: "MX", marketplaceId: "A1AM78C64UM0Y8" },
+  BRL: { marketplace: "BR", marketplaceId: "A2Q3Y263D00KWC" },
+  GBP: { marketplace: "UK", marketplaceId: "A1F83G8C2ARO7P" },
+  // EUR is absent ON PURPOSE -- see the header. Do not add it.
+};
+
+/**
+ * Marketplace for an adjustment charge, from the currency Amazon billed it in.
+ * Returns null when the currency maps to more than one marketplace (EUR) or is
+ * unrecognised -- callers must leave such rows 'UNKNOWN' rather than guess.
+ */
+export function marketplaceForCurrency(
+  currency: string | undefined | null,
+): MarketplaceAttribution | null {
+  const c = String(currency ?? "").trim().toUpperCase();
+  if (!c) return null;
+  return CURRENCY_TO_MARKETPLACE[c] ?? null;
+}

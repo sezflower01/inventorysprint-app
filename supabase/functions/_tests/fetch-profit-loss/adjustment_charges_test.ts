@@ -21,7 +21,7 @@
  * itemised event, which is worse than the bug being fixed.
  */
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
-import { adjustmentCharges, routeAdjustment } from "../../fetch-profit-loss/adjustment-router.ts";
+import { adjustmentCharges, routeAdjustment, marketplaceForCurrency } from "../../fetch-profit-loss/adjustment-router.ts";
 
 const money = (amount: number, code = "USD") => ({
   CurrencyAmount: String(amount),
@@ -295,4 +295,65 @@ Deno.test("a genuine reimbursement is NOT caught by the balance-move branch", ()
   // mapped, income-bearing types and must keep their own columns.
   assertEquals(routeAdjustment("REVERSAL_REIMBURSEMENT", 12.34)?.column, "reversal_reimbursement");
   assertEquals(routeAdjustment("WAREHOUSE_LOST", 7.77)?.column, "warehouse_lost");
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// marketplaceForCurrency -- adjustment rows were all written 'UNKNOWN'
+//
+// An adjustment event carries no AmazonOrderId (measured: 0 of 1,991 rows in a
+// re-pulled year had a real one), so the billing currency is the only signal
+// there is. These tests pin the two decisions that are easy to undo by
+// accident: that a recognised currency resolves, and that an AMBIGUOUS one
+// must NOT.
+// ─────────────────────────────────────────────────────────────────────────────
+
+Deno.test("each single-marketplace currency resolves to its own marketplace", () => {
+  for (const [cur, code, id] of [
+    ["USD", "US", "ATVPDKIKX0DER"],
+    ["CAD", "CA", "A2EUQ1WTGCTBG2"],
+    ["MXN", "MX", "A1AM78C64UM0Y8"],
+    ["BRL", "BR", "A2Q3Y263D00KWC"],
+    ["GBP", "UK", "A1F83G8C2ARO7P"],
+  ] as const) {
+    const got = marketplaceForCurrency(cur);
+    assertEquals(got?.marketplace, code, `${cur} should map to ${code}`);
+    assertEquals(got?.marketplaceId, id, `${cur} should carry ${code}'s id`);
+  }
+});
+
+Deno.test("EUR stays unattributed, because it is five marketplaces", () => {
+  // DE, FR, IT, ES and NL all bill in euro. Returning 'DE' would move money
+  // into a specific country's report on no evidence, which is strictly worse
+  // than UNKNOWN: UNKNOWN is visibly unattributed, a wrong code is not.
+  // If this test fails because someone added EUR, that is the bug.
+  assertEquals(marketplaceForCurrency("EUR"), null);
+});
+
+Deno.test("an unrecognised, empty or missing currency never guesses", () => {
+  for (const bad of ["JPY", "AUD", "ZZZ", "", "   ", undefined, null]) {
+    assertEquals(
+      marketplaceForCurrency(bad as string | undefined | null),
+      null,
+      `${JSON.stringify(bad)} must not resolve`,
+    );
+  }
+});
+
+Deno.test("currency codes are matched case- and whitespace-insensitively", () => {
+  // Amazon has been seen to vary casing on other fields; see
+  // amazon-renamed-transaction-types-july for the cost of an exact-match
+  // assumption.
+  assertEquals(marketplaceForCurrency(" cad ")?.marketplace, "CA");
+  assertEquals(marketplaceForCurrency("Usd")?.marketplace, "US");
+});
+
+Deno.test("a resolved attribution is never the literal 'UNKNOWN'", () => {
+  // Guards against a refactor that returns a placeholder object instead of
+  // null -- callers test for null, and an object would defeat the fallback.
+  for (const cur of ["USD", "CAD", "MXN", "BRL", "GBP"]) {
+    const got = marketplaceForCurrency(cur);
+    assertEquals(got !== null, true);
+    assertEquals(got!.marketplace === "UNKNOWN", false);
+    assertEquals(got!.marketplaceId.length > 0, true);
+  }
 });
