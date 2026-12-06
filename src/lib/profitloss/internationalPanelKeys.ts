@@ -66,11 +66,37 @@ export const INCOME_DEDUCTION_KEYS = ["refunds", "shipping_credit_refunds", "gif
 // report above it. Fixing it properly means choosing ONE basis for the whole
 // P&L, which is a decision about the accounts, not a bug fix.
 // fbm_shipping_label_fee joined this list on 2026-12-05, when it became a real
-// EXPENSE_ROWS line (see plModel). It is included for TAXONOMY parity -- the
+// EXPENSE_ROWS line (see plModel). It is here for TAXONOMY parity -- the
 // internationalPanelTaxonomy test requires these lists to cover exactly the
-// same ground as plModel -- but it will contribute ~nothing per marketplace in
-// practice, because every adjustment row is currently written with
-// marketplace = 'UNKNOWN'. That is a separate, known defect; when it is fixed,
-// non-US postage will start appearing here automatically rather than needing
-// another hand edit, which is the point of keeping the lists in step.
+// same ground as plModel.
+//
+// ⚠️ IT READS 0.00 FOR CA/MX/BR, AND THAT IS THE CORRECT ANSWER. Do not treat
+// the zero as a symptom.
+//
+// This comment used to predict the opposite. It said the zero was caused by
+// every adjustment row being stored with marketplace = 'UNKNOWN', and that
+// "non-US postage will start appearing here automatically" once that was
+// fixed. The UNKNOWN defect was real and IS now fixed (adjustment rows are
+// attributed from the billing currency -- see fetch-profit-loss's
+// marketplaceForCurrency, and the stored history was re-pulled month by month
+// on 2026-12-06). The prediction was still wrong: after attributing all
+// eleven months of 2026, every single postage dollar landed in US, and CA, MX
+// and BR came out at exactly 0.00.
+//
+// The reason is product, not plumbing: Buy Shipping labels are a US
+// -marketplace facility. CA/MX/BR sell by Remote Fulfillment out of US
+// inventory, so Amazon never bills this account a non-US postage charge.
+//
+// What the re-attribution DID move into this panel is reimbursement income,
+// which arrives on the same adjustment events: a non-trivial sum across the
+// three marketplaces, previously counted as US because the P&L RPCs read
+// marketplace IS NULL OR 'US' OR 'UNKNOWN' as US. Verified 2026-12-06 against
+// get_monthly_pl_breakdown: per-marketplace reimbursements come entirely from
+// re-attributed adjustment rows (every other event type contributes 0.00),
+// and US + CA + MX + BR sums to the account-wide total, so the money moved
+// rather than being duplicated.
+//
+// Keep the key in the list regardless. Parity with plModel is what the test
+// pins, and if Amazon ever does bill a non-US label it will appear here with
+// no further edit -- which remains the point of keeping the lists in step.
 export const AMAZON_FEE_KEYS = ["referral_fees", "variable_closing_fees", "fixed_closing_fees", "fba_fees", "fba_customer_return_fees", "fba_inbound_fees", "fba_inbound_convenience_fee", "fba_storage_fees", "fba_removal_fees", "fba_disposal_fees", "fba_long_term_storage_fees", "digital_services_fee", "other_fees", "liquidations_brokerage_fee", "re_commerce_grading_charge", "hrr_non_apparel", "shipping_chargeback", "compensated_clawback", "fbm_shipping_label_fee"] as const;
