@@ -115,6 +115,45 @@ Deno.serve(async (req) => {
       throw new Error("user_id and month ('YYYY-MM-01') required");
     }
 
+    // ── EXPECTED-CHANGE ALLOWANCE (2026-12-05) ───────────────────────────
+    //
+    // The short-fetch guard below refuses to write when the fetch yields
+    // fewer rows than are stored, because that is what a truncated fetch
+    // looks like and overwriting on it would delete real data. It cannot,
+    // however, tell a truncated fetch from a DELIBERATE reduction.
+    //
+    // That happened the first time the router learned to drop a type:
+    // ReserveCredit/ReserveDebit stopped producing rows, so re-pulling March
+    // offered 132 rows against 142 stored and was correctly refused. The
+    // reduction was intended and the figures were right.
+    //
+    // ⚠️ THIS DOES NOT DISABLE THE GUARD, AND MUST NOT BE MADE TO. The
+    // allowance is the SMALLER of what the caller declared and what this run
+    // can actually account for -- `routedNull`, the rows the router
+    // deliberately dropped. Both have to agree:
+    //
+    //   * the caller states a shrink is expected, so it is never a surprise;
+    //   * the run proves it, because a genuinely short fetch does NOT raise
+    //     routedNull -- it just returns fewer items.
+    //
+    // So a truncated fetch still cannot get through by passing a big number,
+    // which is exactly the hole a bare `force` flag would open.
+    const expectRemovedRaw = Number(body.expect_removed ?? 0);
+    if (!Number.isFinite(expectRemovedRaw) || expectRemovedRaw < 0
+        || Math.floor(expectRemovedRaw) !== expectRemovedRaw) {
+      throw new Error('expect_removed must be a non-negative whole number');
+    }
+    // Cap it anyway. A declared allowance is a statement about a handful of
+    // reclassified rows, never about a whole month, so a fat-fingered value
+    // is rejected loudly rather than clamped quietly.
+    const EXPECT_REMOVED_MAX = 100;
+    if (expectRemovedRaw > EXPECT_REMOVED_MAX) {
+      throw new Error(
+        `expect_removed ${expectRemovedRaw} exceeds the ${EXPECT_REMOVED_MAX}-row cap; ` +
+        `a shrink that large is not a reclassification -- investigate instead`);
+    }
+    const expectRemoved = expectRemovedRaw;
+
     const monthStart = new Date(`${month}T00:00:00Z`);
     const nextMonth = new Date(Date.UTC(
       monthStart.getUTCFullYear(), monthStart.getUTCMonth() + 1, 1, 0, 0, 0));
@@ -320,6 +359,9 @@ Deno.serve(async (req) => {
       api_items: items.length,
       api_rows_after_dedupe: rows.length,
       api_items_routed_to_nothing: routedNull,
+      // Recorded so a month written under an allowance is distinguishable
+      // later from one that needed none.
+      expect_removed: expectRemoved,
       api_items_skipped_liquidation: skippedLiquidation,
       // The gate the apply decision actually turns on.
       api_items_via_catchall: catchAllCount,
@@ -357,13 +399,21 @@ Deno.serve(async (req) => {
     // GUARD: a fetch that produced fewer rows than are stored is treated as
     // short, not as a correction. Checked here AND again inside the SQL
     // function, because this is the one mistake that would delete real data.
-    if (rows.length < storedCount) {
-      await persistReport(supa, { ...report, wrote: false,
-        aborted: `REFUSED: ${rows.length} fetched rows < ${storedCount} stored` });
-      return new Response(JSON.stringify({
-        ...report, wrote: false,
-        aborted: `REFUSED: ${rows.length} fetched rows < ${storedCount} stored -- fetch looks short, nothing written`,
-      }, null, 2), { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+    // The allowance is the smaller of the caller's declaration and what this
+    // run can account for by rows the router deliberately dropped. See
+    // EXPECTED-CHANGE ALLOWANCE above for why both are required.
+    const allowedShrink = Math.min(expectRemoved, routedNull);
+    const shortfall = storedCount - rows.length;
+    if (shortfall > allowedShrink) {
+      const why = shortfall > expectRemoved
+        ? `declared expect_removed=${expectRemoved}`
+        : `only ${routedNull} row(s) were deliberately dropped, so the rest is unaccounted for`;
+      const aborted =
+        `REFUSED: ${rows.length} fetched rows < ${storedCount} stored ` +
+        `(short by ${shortfall}, allowed ${allowedShrink}) -- ${why}; nothing written`;
+      await persistReport(supa, { ...report, wrote: false, aborted });
+      return new Response(JSON.stringify({ ...report, wrote: false, aborted }, null, 2),
+        { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
     }
 
     if (!apply) {
@@ -379,7 +429,11 @@ Deno.serve(async (req) => {
     }
 
     const { data: applied, error: applyErr } = await supa.rpc('repull_month_adjustments_apply', {
-      p_user: userId, p_month: month, p_rows: rows, p_min_rows: storedCount,
+      p_user: userId, p_month: month, p_rows: rows,
+      // The SQL function re-checks the same guard, so the allowance has to
+      // reach it too or it refuses after this one has passed. Derived from
+      // allowedShrink, never from the caller's raw expect_removed.
+      p_min_rows: storedCount - allowedShrink,
     });
     if (applyErr) {
       // Record the refusal too: an apply that declined is a result, and losing
