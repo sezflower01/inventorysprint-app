@@ -209,3 +209,55 @@ Deno.test("a postage charge is still a positive cost", () => {
   // amount: a charge arrives negative and must land positive.
   assertEquals(routeAdjustment("PostageBilling_Postage", -3.25)?.value, 3.25);
 });
+
+// ---------------------------------------------------------------------------
+// Reserve movements and BuyerRecharge. Added 2026-12-05 after applying March,
+// where a cancelling ReserveDebit/ReserveCredit pair had been booked into
+// `reimbursements` through the catch-all. The net was zero so the month's
+// figure was correct -- the hazard is a pair whose halves get separated.
+// Amounts below are synthetic.
+// ---------------------------------------------------------------------------
+
+Deno.test("reserve movements produce NO row at all", () => {
+  // Not income, not expense: Amazon holds the money back and later releases
+  // it. Its own Unified report has no reserve row of any kind.
+  assertEquals(routeAdjustment("ReserveCredit", 500), null);
+  assertEquals(routeAdjustment("ReserveDebit", -500), null);
+});
+
+Deno.test("reserve movements are dropped on EITHER sign", () => {
+  // The sign carries no meaning here, so neither direction may fall through
+  // to the catch-all.
+  for (const t of ["ReserveCredit", "ReserveDebit"]) {
+    for (const amt of [250, -250]) {
+      assertEquals(routeAdjustment(t, amt), null, `${t} ${amt}`);
+    }
+  }
+});
+
+Deno.test("a reserve pair can no longer be split by a boundary", () => {
+  // The actual hazard: before the fix these two summed to zero, so any
+  // operation that kept one half and lost the other exposed the full amount.
+  // Now neither half exists.
+  assertEquals(routeAdjustment("ReserveDebit", -1000), null);
+  assertEquals(routeAdjustment("ReserveCredit", 1000), null);
+});
+
+Deno.test("BuyerRecharge is income and is NOT via the catch-all", () => {
+  // Verified against Amazon's own report, so viaCatchAll must be false --
+  // otherwise the counter reads non-zero forever on a type we understand.
+  const route = routeAdjustment("BuyerRecharge", 6.25);
+  assertEquals(route?.column, "reimbursements");
+  assertEquals(route?.value, 6.25);
+  assertEquals(route?.viaCatchAll, false);
+  assertEquals(route?.postage, false);
+});
+
+Deno.test("an unknown type still reaches the catch-all", () => {
+  // Guards against the two branches above being widened into a blanket
+  // 'drop anything unfamiliar', which would recreate the original bug of
+  // unrecognised money vanishing with nothing to report it.
+  const route = routeAdjustment("SomeTypeAmazonHasNotSentYet", 9.99);
+  assertEquals(route?.column, "reimbursements");
+  assertEquals(route?.viaCatchAll, true);
+});

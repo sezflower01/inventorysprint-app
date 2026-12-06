@@ -270,6 +270,44 @@ export function routeAdjustment(
     return { eventType: "adjustment", column: "compensated_clawback", value: amount, postage: false, viaCatchAll: false };
   }
 
+  // ── RESERVE MOVEMENTS ARE NOT P&L EVENTS (2026-12-05) ─────────────────
+  //
+  // ReserveCredit and ReserveDebit move money into and out of the balance
+  // Amazon holds back. Nothing is earned or spent, so neither belongs in any
+  // P&L column -- and Amazon agrees: there is NO reserve row of any kind in
+  // its Unified Transaction report for Mar-Nov 2026, while every other type
+  // this router handles is itemised there.
+  //
+  // They reached `reimbursements` through the catch-all and were counted as
+  // income. March 2026, measured: 5 ReserveDebit rows and 5 ReserveCredit
+  // rows, equal and exactly opposite, a four-figure amount each way.
+  //
+  // ⚠️ THE NET WAS ZERO, SO THE MONTH'S FIGURE WAS RIGHT. That is exactly why
+  // this is worth removing rather than leaving: a cancelling four-figure pair
+  // is only harmless while nothing separates the halves. A pair straddling a
+  // month boundary, a one-sided date filter, or a re-pull of one month and not
+  // its neighbour turns it into four figures of phantom income or expense in a
+  // report that still looks internally consistent. The pair also made
+  // `api_items_via_catchall` read 12 for a month whose only genuinely
+  // unmapped type was two rows, which is how it hid.
+  //
+  // Dropped rows stay visible: the caller counts them as
+  // api_items_routed_to_nothing.
+  if (t.includes("RESERVECREDIT") || t.includes("RESERVEDEBIT")) {
+    return null;
+  }
+
+  // BuyerRecharge IS income, and is NOT routed via the catch-all any more.
+  // Verified 2026-12-05: Amazon's Unified report carries it as
+  // `type = Adjustment, description = Buyer Recharge`, 2 rows for March 2026,
+  // and its total matches this column's March movement exactly. Routing it
+  // explicitly leaves viaCatchAll to mean what it says -- a type nobody has
+  // ever looked at -- instead of being permanently non-zero because of two
+  // rows that are in fact understood.
+  if (t.includes("BUYERRECHARGE")) {
+    return { eventType: "adjustment", column: "reimbursements", value: amount, postage: false, viaCatchAll: false };
+  }
+
   // Everything else, EITHER SIGN. This used to be `amount > 0`, which silently
   // discarded unrecognised negatives -- no row, so nothing downstream could
   // even report them missing. Zero still writes nothing: a row carrying no
