@@ -1522,13 +1522,39 @@ const LiveSales = ({
         needs_price_enrich?: boolean | null;
         price_enrich_status?: string | null;
       }> = [];
+      // ── One scan, two consumers ─────────────────────────────────────────────
+      // This used to be TWO identical paginated scans of sales_orders: this one
+      // for the chart, and a second one ~250 lines below for the product
+      // breakdown. Same range, same user, same `.not(order_id like %-REFUND)`,
+      // same marketplace branch, same `order by order_date, id` — ONLY the
+      // column lists differed, so the second scan re-read every row this one
+      // had already fetched.
+      //
+      // Diagnosed 2026-12-09. Cost scales with the range: rows are paged at
+      // PAGE per HTTP request, so the duplicate scan added one extra SEQUENTIAL
+      // round trip per page, doubling the sales_orders round trips for every
+      // refresh. On the Year range that was enough to push a single refresh
+      // past the 20 s poll interval, so the fetch never finished before the
+      // next tick wanted to start; the in-flight guard then skips ticks, which
+      // on screen reads as the page being frozen rather than merely slow. That
+      // was the actual bug report. Per-page server time measured ~72 ms, so the
+      // round-trip count — not the SQL — is what dominates.
+      //
+      // PAGE stays 1000: PostgREST caps the row count server-side and truncates
+      // silently, so raising it buys nothing and loses rows.
+      //
+      // The select below is the UNION of both column lists — `title`,
+      // `image_url` and `fulfillment_channel` came from the breakdown scan.
+      // Keep it that way: a column added for one consumer MUST be added here,
+      // or the other consumer silently reads undefined instead of erroring.
+      const periodRawRows: any[] = [];
       {
         const PAGE = 1000;
         for (let from = 0; ; from += PAGE) {
           if (isStale()) return;
           let q = supabase
             .from("sales_orders")
-            .select("id, order_date, purchase_timestamp_utc, quantity, sold_price, total_sale_amount, estimated_price, locked_est_price, marketplace, status, is_cancelled, order_status, order_type, order_id, asin, sku, seller_sku, price_source, price_calc_mode, needs_price_enrich, price_enrich_status, promotion_discount, promotion_discount_currency")
+            .select("id, order_date, purchase_timestamp_utc, quantity, sold_price, total_sale_amount, estimated_price, locked_est_price, marketplace, status, is_cancelled, order_status, order_type, order_id, asin, sku, seller_sku, price_source, price_calc_mode, needs_price_enrich, price_enrich_status, promotion_discount, promotion_discount_currency, title, image_url, fulfillment_channel")
             .eq("user_id", user.id)
             .gte("order_date", rangeStart)
             .lte("order_date", rangeEnd)
@@ -1549,6 +1575,13 @@ const LiveSales = ({
           if (isStale()) return;
           if (pageErr) throw pageErr;
           if (!page || page.length === 0) break;
+
+          // Raw, unfiltered, in fetch order — byte-for-byte what the breakdown
+          // scan used to collect for itself. Pushed BEFORE the chart's own
+          // dedupe/skip pass below, because that pass is deliberately narrower
+          // (it drops cancelled/replacement rows) and the breakdown applies its
+          // own equivalent filter later via `validToday`.
+          periodRawRows.push(...page);
 
           for (const row of page) {
             if (seenSalesOrderRowIds.has(row.id)) continue;
@@ -1769,38 +1802,14 @@ const LiveSales = ({
       // ── 2. Product breakdown: fetch the full selected period so KPIs match fees/cost/refunds ──
       const breakdownStart = rangeStart;
       const breakdownEnd = rangeEnd;
-      const todayData: any[] = [];
-      {
-        const PAGE = 1000;
-        for (let from = 0; ; from += PAGE) {
-          if (isStale()) return;
-          let q = supabase
-            .from("sales_orders")
-            .select("id, order_id, asin, title, image_url, quantity, sold_price, total_sale_amount, estimated_price, locked_est_price, order_date, purchase_timestamp_utc, status, is_cancelled, order_status, order_type, marketplace, fulfillment_channel, price_source, price_calc_mode, needs_price_enrich, promotion_discount, promotion_discount_currency")
-            .eq("user_id", user.id)
-            .gte("order_date", breakdownStart)
-            .lte("order_date", breakdownEnd)
-            .not("order_id", "like", "%-REFUND")
-            .order("order_date", { ascending: true })
-            .order("id", { ascending: true })
-            .range(from, from + PAGE - 1);
-
-          if (selectedMarketplace && selectedMarketplace !== "ALL") {
-            if (selectedMarketplace === "US") {
-              q = q.or("marketplace.eq.US,marketplace.is.null");
-            } else {
-              q = q.eq("marketplace", selectedMarketplace);
-            }
-          }
-
-          const { data: page, error: pageErr } = await q;
-          if (isStale()) return;
-          if (pageErr) throw pageErr;
-          if (!page || page.length === 0) break;
-          todayData.push(...page);
-          if (page.length < PAGE) break;
-        }
-      }
+      // Reuses the single scan above instead of re-fetching the identical rows.
+      // breakdownStart/breakdownEnd ARE rangeStart/rangeEnd (see just above), so
+      // periodRawRows already holds exactly this result set, in the same order.
+      // Kept as a named alias rather than inlined because the filtering and
+      // aggregation below is written against `todayData`, and because the name
+      // records that the breakdown wants the RAW rows, not the chart's
+      // already-filtered `allChartRows`.
+      const todayData: any[] = periodRawRows;
 
       const validToday = todayData.filter((row: any) => {
         if (row.is_cancelled === true) return false;
